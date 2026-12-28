@@ -96,7 +96,7 @@ check("no legend when state is unknown even with stale non-zero mem_total",
 
 // A healthy snapshot must still work (regression guard: the guard above must
 // not have broken the normal case).
-const healthy = { mem_total: 8026562560, mem_available: 3000000000,
+const healthy = { anon_reclaim_budget_bytes: 512 * 1024 * 1024, mem_total: 8026562560, mem_available: 3000000000,
                   mem_used: 5000000000, anon_and_kernel: 1200000000,
                   cached: 3800000000, free_percent: 37,
                   groups: [{ name: "app-x.scope", label: "x", current: 500*1048576,

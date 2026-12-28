@@ -705,6 +705,7 @@ class TestCliPauseStateContract:
         st_after_cli = json.loads((st_dir / "state.json").read_text(encoding="utf-8"))
         assert st_after_cli["session_stats"]["actions"] == 1
         assert st_after_cli["session_stats"]["bytes_freed"] == 120 * 1024 * 1024
+        assert st_after_cli["relief"]["freed"] == 120 * 1024 * 1024
 
         # 3. Daemon wakes on its next tick and MUST keep the manual session_stats!
         snap1 = daemon.supervise_once()

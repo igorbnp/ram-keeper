@@ -145,6 +145,26 @@ def test_total_asked_per_victim_never_exceeds_its_slice(monkeypatch, recorder):
         f"above its {slice_bytes // MB}MB slice")
 
 
+def test_partial_eagain_charges_bytes_requested_across_victims_and_phases(tmp_path):
+    st = steward_with(max_reclaim_per_pass=192 * MB, max_victim_fraction=25)
+    st.log_path = tmp_path / "events.jsonl"
+    calls = []
+
+    def partial(group, amount, cache_only=False):
+        calls.append((group.name, amount))
+        # Partial work or rapid refault: the accounting moved only 1 MiB.
+        return rk.Action(group.label, amount, MB, 0, "eagain", MB)
+
+    st.reclaim_from = partial
+    groups = [make_group(name, 512 * MB, anon=350 * MB, reclaimable=40 * MB)
+              for name in ("app-a.scope", "app-b.scope")]
+    result = st.relieve(make_snapshot(groups), force=True)
+    assert sum(amount for _, amount in calls) == 192 * MB
+    assert all(sum(amount for name, amount in calls if name == g["name"]) <= 128 * MB
+               for g in groups)
+    assert result["freed"] == len(calls) * MB   # Never report the charged budget as freed.
+
+
 def test_cache_is_asked_before_anon(monkeypatch, recorder):
     """Ordering is the policy: cheap and invisible pages go first."""
     steward = steward_with(max_reclaim_per_pass=4096 * MB)
@@ -331,7 +351,7 @@ def test_gone_or_denied_does_not_spend_the_budget():
     assert reply.names == ["app-gone.scope", "app-denied.scope", "app-live.scope"]
 
 
-def test_cache_write_uses_swappiness_zero_and_falls_back(tmp_path, monkeypatch):
+def test_rejected_cache_only_request_never_retries_with_default_swappiness(tmp_path, monkeypatch):
     import errno
     steward = steward_with()
     path, group = _fake_cgroup(tmp_path, current=100 * MB, with_reclaim_file=True)
@@ -357,13 +377,552 @@ def test_cache_write_uses_swappiness_zero_and_falls_back(tmp_path, monkeypatch):
 
     monkeypatch.setattr("builtins.open", fake_open)
     action = steward.reclaim_from(group, 32 * MB, cache_only=True)
-    assert writes == [f"{32 * MB} swappiness=0", str(32 * MB)]
-    assert action.outcome == "ok"
+    assert writes == [f"{32 * MB} swappiness=0"]
+    assert action.outcome == "cache-only-unsupported"
+    assert (action.freed, action.cgroup_freed, action.swapped_out) == (0, 0, 0)
 
     writes.clear()
     action = steward.reclaim_from(group, 32 * MB, cache_only=False)
     assert writes == [str(32 * MB)]
     assert action.outcome == "ok"
+
+
+def test_disk_swap_named_like_zram_does_not_enable_anon(monkeypatch, tmp_path):
+    # Parse kernel-shaped input, then drive the real policy instead of
+    # pre-setting ram_backed in the fixture. No real reclaim or kernel writes.
+    from unittest.mock import patch
+    swaps = ("Filename Type Size Used Priority\n"
+             "/swap/zram-backup.swap file 1048576 1024 -2\n"
+             "/dev/zram2 file 1048576 1024 -1\n"
+             "/dev/zram-old partition 1048576 1024 1\n")
+    with patch("pathlib.Path.read_text", return_value=swaps):
+        swap = rk.zram_stats()
+    assert swap["disk_used"] == 3 * MB and swap["ram_used"] == 0
+    steward = steward_with()
+    steward.log_path = tmp_path / "events.jsonl"
+    recorder = Recorder()
+    monkeypatch.setattr(steward, "reclaim_from", recorder)
+    group = make_group("app-editor.scope", current=800 * MB, anon=700 * MB)
+    steward.relieve(make_snapshot([group], zram=swap))
+    assert not recorder.asks
+
+    # A matching multi-digit kernel block device still enables the phase.
+    with patch("pathlib.Path.read_text", return_value=swaps + "/dev/zram12 partition 1048576 1024 100\n"):
+        good_swap = rk.zram_stats()
+    assert good_swap["ram_used"] == MB
+    steward.relieve(make_snapshot([group], zram=good_swap))
+    assert recorder.asks and recorder.cache_only == [False]
+
+
+@pytest.mark.parametrize("disk_prio,expected_anon_mb", [
+    ("101", 0), ("100", 0), ("?", 0), ("99", 48),
+])
+def test_mixed_swap_priority_and_remaining_room_bound_the_actual_requests(
+        tmp_path, disk_prio, expected_anon_mb):
+    from unittest.mock import patch
+    swaps = ("Filename Type Size Used Priority\n"
+             "/dev/zram3 partition 114688 0 100\n"
+             f"/swap/swapfile file 1048576 0 {disk_prio}\n")
+    with patch("pathlib.Path.read_text", return_value=swaps):
+        swap = rk.zram_stats()
+    steward = steward_with(max_victim_fraction=25, max_reclaim_per_pass=512 * MB)
+    steward.log_path = tmp_path / "events.jsonl"
+    recorder = Recorder()
+    steward.reclaim_from = recorder
+    groups = [make_group("app-a.scope", 100 * MB, anon=96 * MB),
+              make_group("app-b.scope", 100 * MB, anon=96 * MB)]
+    steward.relieve(make_snapshot(groups, zram=swap), force=True)
+    assert sum(amount for _, amount in recorder.asks) == expected_anon_mb * MB
+    if expected_anon_mb:
+        assert [amount // MB for _, amount in recorder.asks] == [25, 23]
+
+
+def test_partial_swap_table_never_authorizes_anon_even_when_zram_looks_suitable():
+    from unittest.mock import patch
+    table = ("Filename Type Size Used Priority\n"
+             "/dev/zram0 partition 524288 0 1\n"
+             "/swap/fast file unreadable 0 100\n")
+    with patch("pathlib.Path.read_text", return_value=table):
+        swap = rk.zram_stats()
+    assert swap["complete"] is False
+    assert not rk.zram_has_room(swap)
+
+
+def test_denied_request_is_not_credited_for_concurrent_release(tmp_path, monkeypatch):
+    path, group = _fake_cgroup(tmp_path, current=100 * MB, with_reclaim_file=True)
+    st = steward_with()
+    real_open = open
+
+    def denied(file, mode="r", *args, **kwargs):
+        if Path(file) == group.reclaim_file and "w" in mode:
+            (path / "memory.current").write_text(str(20 * MB))
+            raise PermissionError("kernel rejected this request")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", denied)
+    action = st.reclaim_from(group, 80 * MB)
+    assert (action.outcome, action.freed, action.cgroup_freed) == ("denied", 0, 0)
+
+
+def _make_scannable(path, current=512 * MB):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "memory.current").write_text(str(current))
+    (path / "memory.stat").write_text(
+        f"anon {current // 2}\nfile {current // 2}\ninactive_file {current // 2}\n")
+    (path / "memory.reclaim").write_text("untouched")
+    (path / "memory.swap.current").write_text("0")
+    (path / "memory.swap.max").write_text("max")
+    return path
+
+
+def test_nested_protected_units_cannot_expose_their_descendants(tmp_path):
+    root = tmp_path / "tree"
+    for name in ("session-7.scope", "quickshell.service", "protected-app.service", "ordinary.service"):
+        _make_scannable(root / name)
+        _make_scannable(root / name / "worker")
+    groups = {g.path.parent.name: g for g in rk.scan(root, {"protected-app"}, 1)}
+    assert groups["session-7.scope"].inviolable and groups["session-7.scope"].protected
+    assert groups["quickshell.service"].inviolable and groups["quickshell.service"].protected
+    assert groups["protected-app.service"].protected
+    assert not groups["ordinary.service"].protected
+
+
+@pytest.mark.parametrize("change", ["shrink", "replace", "delegated"])
+def test_reclaim_revalidates_live_leaf_and_accounting_before_write(tmp_path, change):
+    root = tmp_path / "tree"
+    path = _make_scannable(root / "app.scope")
+    group, = rk.scan(root, set(), 1)
+    if change == "shrink":
+        (path / "memory.current").write_text(str(32 * MB))
+    elif change == "replace":
+        path.rename(root / "old.scope")
+        _make_scannable(path)
+    else:
+        _make_scannable(path / "new-child.scope")
+    result = steward_with(max_victim_fraction=25).reclaim_from(group, 64 * MB, cache_only=True)
+    assert not result.freed and (path / "memory.reclaim").read_text() == "untouched"
+
+
+def test_valid_live_leaf_still_accepts_bounded_request(tmp_path):
+    path = _make_scannable(tmp_path / "tree" / "app.scope")
+    group, = rk.scan(path.parent, set(), 1)
+    result = steward_with(max_victim_fraction=25).reclaim_from(group, 64 * MB, cache_only=True)
+    assert result.outcome == "ok"
+    assert (path / "memory.reclaim").read_text() == f"{64 * MB} swappiness=0"
+
+
+def test_manual_reclaim_cannot_overlap_another_active_pass(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    first = steward_with(max_reclaim_per_pass=64 * MB)
+    second = steward_with(max_reclaim_per_pass=64 * MB)
+    group = make_group("app-a.scope", current=512 * MB, anon=400 * MB, reclaimable=100 * MB)
+    snap = make_snapshot([group])
+    entered, release = Event(), Event()
+    def blocked(g, amount, cache_only=False):
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("test synchronization failed")
+        return rk.Action(g.label, amount, amount, 0, "ok", amount)
+    first.reclaim_from = blocked
+    second.reclaim_from = Recorder()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(first.relieve, snap, True)
+        try:
+            assert entered.wait(3)
+            result = second.relieve(snap, force=True)
+            assert result["acted"] is False
+            assert second.reclaim_from.asks == []
+            assert "busy" in result["reason"]
+        finally:
+            release.set()
+        assert pending.result(timeout=3)["acted"] is True
+
+
+@pytest.mark.parametrize("reading,pressure,expected", [
+    (True, {"available": True, "some_avg60": 0.0, "full_avg10": 0.0, "full_available": True}, 48),
+    (True, {"available": True, "some_avg60": 0.0, "full_avg10": 10.0, "full_available": True}, 0),
+    (True, {"available": False, "some_avg60": 0.0, "full_avg10": 0.0, "full_available": False}, 0),
+    (True, {"available": True, "some_avg60": 0.0, "full_avg10": 0.0, "full_available": False}, 0),
+    (False, {"available": True, "some_avg60": 0.0, "full_avg10": 0.0, "full_available": True}, 0),
+])
+def test_published_anon_budget_uses_same_eligibility_as_the_pass(
+        monkeypatch, reading, pressure, expected):
+    st = steward_with(cache_first=False)
+    monkeypatch.setattr(rk, "meminfo", lambda: (
+        {"MemTotal": 8192 * MB, "MemAvailable": 128 * MB} if reading else {}))
+    monkeypatch.setattr(rk, "psi", lambda *_: pressure)
+    monkeypatch.setattr(rk, "zram_stats", lambda: {"devices": [
+        {"ram_backed": True, "size": 112 * MB, "used": 0}]})
+    monkeypatch.setattr(rk, "scan", lambda *_:
+                        [rk.Cgroup(Path("/tmp/fake-a"), "app-a.scope", "scope", "a",
+                                   current=512 * MB, anon=400 * MB)])
+    st.reclaim_from = Recorder()
+    snap = st.snapshot()
+    assert snap["anon_reclaim_budget_bytes"] == expected * MB
+    st.relieve(snap, force=True)
+    assert sum(amount for _, amount in st.reclaim_from.asks) == expected * MB
+
+
+def test_resume_reports_unlink_failure_instead_of_false_success(tmp_path, monkeypatch):
+    pause = rk.state_dir() / "pause.json"
+    pause.parent.mkdir(parents=True, exist_ok=True)
+    pause.write_text('{"paused_until": null}')
+    real_unlink = Path.unlink
+    def fail(path, *args, **kwargs):
+        if path == pause:
+            raise PermissionError("filesystem refused")
+        return real_unlink(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", fail)
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    with pytest.raises(PermissionError):
+        rk.resume_daemon()
+    assert pause.exists()
+
+
+def test_expiry_cannot_delete_a_concurrently_requested_new_pause(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    path = rk.state_dir() / "pause.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"paused_until": 1}')
+    read_old, done = Event(), Event()
+    real_read = rk._read_regular_bytes
+    def read(p, *args, **kwargs):
+        value = real_read(p, *args, **kwargs)
+        if p == path and not read_old.is_set():
+            read_old.set()
+            # Without serialization the new request finishes before expiry
+            # unlinks the stale path. Inside the lock it must wait.
+            done.wait(0.3)
+        return value
+    monkeypatch.setattr(rk, "_read_regular_bytes", read)
+    def renew():
+        assert read_old.wait(3)
+        try:
+            return rk.pause_daemon()
+        finally:
+            done.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        renewed = pool.submit(renew)
+        steward_with()._check_pause()
+        assert renewed.result(timeout=3)["paused"]
+    assert path.exists()
+    assert json.loads(path.read_text())["paused_until"] is None
+
+
+@pytest.mark.parametrize("live_swap,full_psi,expect_write", [
+    (True, 0.0, True), (False, 0.0, False), (True, 10.0, False), (True, None, False),
+])
+def test_anon_rechecks_live_swap_and_psi_after_sampling(
+        tmp_path, monkeypatch, live_swap, full_psi, expect_write):
+    path = _make_scannable(tmp_path / "tree" / "app.scope")
+    group, = rk.scan(path.parent, set(), 1)
+    # The pass had sampled ample room earlier; the kernel readings may have
+    # changed during prior cache operations or other application activity.
+    monkeypatch.setattr(rk, "zram_stats", lambda: {"devices": [
+        {"ram_backed": True, "size": (512 if live_swap else 64) * MB, "used": 0}]})
+    monkeypatch.setattr(rk, "psi", lambda *_: {
+        "available": True, "full_available": full_psi is not None,
+        "full_avg10": full_psi})
+    steward_with(max_victim_fraction=25).reclaim_from(group, 64 * MB)
+    assert (path / "memory.reclaim").read_text() == (
+        str(64 * MB) if expect_write else "untouched")
+
+
+def test_unreadable_swap_sample_does_not_credit_unverified_ram(tmp_path, monkeypatch):
+    path, group = _fake_cgroup(tmp_path, current=300 * MB, with_reclaim_file=True)
+    def settle(_self):
+        (path / "memory.current").write_text(str(200 * MB))
+        (path / "memory.swap.current").write_text("unreadable")
+    monkeypatch.setattr(rk.Steward, "_settle", settle)
+    action = steward_with().reclaim_from(group, 100 * MB)
+    assert (action.outcome, action.freed) == ("accounting-unavailable-after-write", 0)
+
+
+def test_session_stats_empty_label_clears_prior_target():
+    ss = rk.SessionStats()
+    ss.record(MB, "Previous app")
+    ss.record(2 * MB, "")
+    assert ss.last_relief_label == ""
+    assert ss.last_relief_bytes == 2 * MB
+
+
+def test_new_pause_during_sampling_blocks_the_first_automatic_reclaim(monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    st = steward_with(max_reclaim_per_pass=256 * MB)
+    st.reclaim_from = Recorder()
+    g = make_group("app-a.scope", 1024 * MB, anon=400 * MB, reclaimable=256 * MB)
+    def sampling():
+        rk.pause_daemon()
+        return make_snapshot([g])
+    st.snapshot = sampling
+    st.supervise_once()
+    assert not st.reclaim_from.asks
+
+
+def test_oversized_pause_file_fails_closed_in_both_preview_and_execution(monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    rk.pause_daemon()
+    (rk.state_dir() / "pause.json").write_bytes(b" " * 65537)
+    st = steward_with(max_reclaim_per_pass=256 * MB)
+    st.reclaim_from = Recorder()
+    g = make_group("app-a.scope", 1024 * MB, anon=400 * MB, reclaimable=256 * MB)
+    snap = make_snapshot([g])
+    rk.set_observe_only(True)
+    preview = st.relieve(snap)
+    rk.set_observe_only(False)
+    result = st.relieve(snap)
+    assert rk._peek_paused() is True
+    assert st._paused is True
+    assert preview["reason"] == "paused"
+    assert result["reason"] == "paused"
+    assert not result["acted"]
+    assert not st.reclaim_from.asks
+
+
+def test_new_pause_between_requests_stops_auto_pass_but_explicit_manual_still_works(monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    st = steward_with(max_reclaim_per_pass=256 * MB, max_victim_fraction=5)
+    groups = [make_group(f"app-{i}.scope", 1024 * MB, anon=400 * MB, reclaimable=256 * MB)
+              for i in range(2)]
+    calls = []
+    def first_pauses(group, amount, cache_only=False):
+        calls.append(group.name)
+        rk.pause_daemon()
+        return rk.Action(group.label, amount, amount, 0, "ok", amount)
+    st.reclaim_from = first_pauses
+    result = st.relieve(make_snapshot(groups))
+    assert len(calls) == 1 and result["acted"]
+    manual = steward_with(max_reclaim_per_pass=256 * MB)
+    manual.reclaim_from = Recorder()
+    assert manual.relieve(make_snapshot(groups), force=True)["acted"]
+    assert manual.reclaim_from.asks
+
+
+def test_newly_protected_unit_is_rechecked_after_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    path = _make_scannable(tmp_path / "tree" / "app-garden.scope")
+    group, = rk.scan(path.parent, set(), 1)
+    st = steward_with(max_victim_fraction=25)
+    rk.add_never_reclaim("app-garden.scope")
+    result = st.reclaim_from(group, 64 * MB, cache_only=True)
+    assert result.outcome == "target-changed"
+    assert (path / "memory.reclaim").read_text() == "untouched"
+
+
+def test_observation_matches_bounded_active_plan_without_reclaim_or_side_effects(monkeypatch):
+    g = make_group("app-a.scope", 1024 * MB, anon=700 * MB, reclaimable=100 * MB)
+    protected = make_group("session-3.scope", 2048 * MB, anon=1000 * MB, reclaimable=500 * MB)
+    snap = make_snapshot([g, protected])
+    active = steward_with(max_reclaim_per_pass=256 * MB, max_victim_fraction=25)
+    active.reclaim_from = Recorder()
+    active.relieve(snap, force=True)
+    st = steward_with(max_reclaim_per_pass=256 * MB, max_victim_fraction=25)
+    st.reclaim_from = Recorder()
+    st._anon_ready_at["unchanged"] = 1.0
+    st._swap_history["unchanged"] = (2, 1.0)
+    before = st.session_stats.as_dict()
+    monkeypatch.setattr(st, "log", lambda *_: (_ for _ in ()).throw(AssertionError("logged plan")))
+    rk.set_observe_only(True)
+    for cache in (False, True):
+        result = st.relieve(snap, force=True, cache_only=cache)
+        d = result["decision"]
+        assert result["observe_only"] is True and d["mode"] == "observe"
+        assert result["actions"] == [] and result["acted"] is False and result["freed"] == 0
+        assert result["swapped_out"] == 0 and not st.reclaim_from.asks
+        assert d["planned_bytes"] == sum(t["requested_bytes"] for t in d["targets"])
+        assert d["planned_bytes"] <= d["requested_bytes"] <= 256 * MB
+        assert all(t["label"] == "app-a.scope" for t in d["targets"])
+        if not cache:
+            assert d["planned_bytes"] == sum(a for _, a in active.reclaim_from.asks)
+        else:
+            assert all(t["kind"] == "cache" for t in d["targets"])
+    assert st.session_stats.as_dict() == before
+    assert st.actions_today == st.bytes_reclaimed_today == 0
+    assert st._anon_ready_at == {"unchanged": 1.0}
+    assert st._swap_history == {"unchanged": (2, 1.0)}
+
+
+@pytest.mark.parametrize("content", [
+    '{"observe_only":"false"}', '{"observe_only":0}', '{"observe_only":null}',
+    '{"observe_only":true,"observe_only":false}', 'not-json', '[]',
+])
+def test_ambiguous_observation_config_fails_closed_for_stale_steward(tmp_path, content):
+    st = steward_with()
+    config = rk.config_path()
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(content)
+    assert rk.load_config()["observe_only"] is True
+    path = _make_scannable(tmp_path / "tree" / "app.scope")
+    group, = rk.scan(path.parent, set(), 1)
+    result = st.reclaim_from(group, 32 * MB, cache_only=True)
+    assert result.outcome == "observation-blocked"
+    assert (path / "memory.reclaim").read_text() == "untouched"
+
+
+def test_live_mode_config_toggle_preserves_unknown_fields_and_resume_does_not_disable(monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    p = rk.config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text('{"other": {"custom": 5}, "cache_first": false}')
+    st = steward_with()
+    assert not st.observe_only()
+    assert rk.set_observe_only(True) == {"observe_only": True}
+    rk.pause_daemon()
+    rk.resume_daemon()
+    assert st.observe_only() and rk.Steward().observe_only()
+    persisted = json.loads(p.read_text())
+    assert persisted == {"other": {"custom": 5}, "cache_first": False, "observe_only": True}
+    assert rk.set_observe_only(False) == {"observe_only": False}
+    assert not st.observe_only() and not rk.Steward().observe_only()
+
+
+def test_mode_change_busy_until_active_pass_releases_lock(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    st = steward_with()
+    snap = make_snapshot([make_group("app.scope", 512 * MB, anon=400 * MB, reclaimable=100 * MB)])
+    entered, release = Event(), Event()
+    def active(group, amount, cache_only=False):
+        entered.set()
+        assert release.wait(3)
+        return rk.Action(group.label, amount, amount, 0, "ok", amount)
+    st.reclaim_from = active
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(st.relieve, snap, True)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(BlockingIOError):
+                rk.set_observe_only(True)
+            assert not rk.config_path().exists()
+        finally:
+            release.set()
+        assert pending.result(timeout=3)["acted"]
+    rk.set_observe_only(True)
+    st.reclaim_from = Recorder()
+    assert st.relieve(snap, force=True)["observe_only"]
+    assert st.reclaim_from.asks == []
+
+
+def test_readonly_plan_does_not_remove_expired_pause_or_create_state(monkeypatch):
+    state = rk.state_dir()
+    st = steward_with()
+    snap = make_snapshot([make_group("app.scope", 512 * MB, anon=400 * MB, reclaimable=100 * MB)])
+    st.reclaim_from = Recorder()
+    result = st.plan(snap, force=True)
+    assert result["observe_only"] is False and result["decision"]["mode"] == "observe"
+    assert result["decision"]["planned_bytes"] > 0 and not state.exists()
+    state.mkdir(parents=True)
+    pause = state / "pause.json"
+    marker = state / "paused-by-user"
+    pause.write_text('{"paused_until":1}')
+    marker.touch()
+    st.plan(snap)
+    assert pause.read_text() == '{"paused_until":1}' and marker.exists()
+    assert {p.name for p in state.iterdir()} == {"pause.json", "paused-by-user"}
+    assert not st.reclaim_from.asks
+
+
+def test_refused_mode_write_preserves_config(monkeypatch):
+    p = rk.config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text('{"observe_only": true, "keep": 42}')
+    before = p.read_bytes()
+    monkeypatch.setattr(rk, "_atomic_replace", lambda *_: (_ for _ in ()).throw(PermissionError("denied")))
+    with pytest.raises(PermissionError):
+        rk.set_observe_only(False)
+    assert p.read_bytes() == before and rk.Steward().observe_only()
+    assert not list(p.parent.glob(".*.mode.*"))
+
+
+@pytest.mark.parametrize("args", [
+    ("--observe-only","off","--relieve"),
+    ("--plan","--daemon"), ("--observe-only","on","--protected-add","foo"),
+    ("--plan","--relieve","--sweep-cache"), ("--pause","10","--resume"),
+])
+def test_conflicting_mode_verbs_are_rejected_before_any_mutation(monkeypatch, args):
+    monkeypatch.setattr(sys, "argv", ["ram-keeper", *args])
+    assert rk.main() == 2
+    assert not rk.state_dir().exists() and not rk.config_path().exists()
+
+
+def test_observation_latch_survives_legacy_config_restore_deletion_and_restart():
+    p = rk.config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text('{"cache_first": false}')
+    rk.set_observe_only(True)
+    p.write_text('{"cache_first": false}')
+    assert rk.Steward().observe_only()
+    p.unlink()
+    assert rk.Steward().observe_only()
+    rk.set_observe_only(False)
+    assert not rk.Steward().observe_only()
+
+
+def test_failed_off_after_config_replace_leaves_observation_latched(monkeypatch):
+    import os
+    import stat
+    import errno
+    p = rk.config_path()
+    rk.set_observe_only(True)
+    real_fsync = os.fsync
+    def fail_target_dir(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and json.loads(p.read_text()).get("observe_only") is False:
+            raise OSError(errno.EIO, "simulated durability failure after replace")
+        return real_fsync(fd)
+    monkeypatch.setattr(os, "fsync", fail_target_dir)
+    with pytest.raises(OSError):
+        rk.set_observe_only(False)
+    assert json.loads(p.read_text())["observe_only"] is False
+    assert rk.Steward().observe_only()
+
+
+def test_failed_on_after_latch_creation_fails_closed(monkeypatch):
+    p = rk.config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text('{"observe_only": false}')
+    monkeypatch.setattr(rk, "_atomic_replace", lambda *_: (_ for _ in ()).throw(PermissionError("denied")))
+    with pytest.raises(PermissionError):
+        rk.set_observe_only(True)
+    assert json.loads(p.read_text())["observe_only"] is False
+    assert rk.Steward().observe_only()
+
+
+def test_failed_latch_removal_sync_restores_veto(monkeypatch):
+    import errno
+    rk.set_observe_only(True)
+    latch = rk.state_dir() / "observe-only"
+    real = rk._fsync_directory
+    def fail_unlinked_state(path):
+        if path == latch.parent and not latch.exists():
+            raise OSError(errno.EIO, "simulated post-unlink fsync failure")
+        return real(path)
+    monkeypatch.setattr(rk, "_fsync_directory", fail_unlinked_state)
+    with pytest.raises(OSError):
+        rk.set_observe_only(False)
+    assert latch.exists() and rk.Steward().observe_only()
+
+
+def test_nonregular_latch_is_a_veto_not_a_reason_to_rearm():
+    latch = rk.state_dir() / "observe-only"
+    latch.mkdir(parents=True)
+    assert rk.Steward().observe_only()
+    with pytest.raises(OSError):
+        rk.set_observe_only(False)
+    assert latch.is_dir() and rk.Steward().observe_only()
+
+
+def test_plan_target_display_is_bounded_but_totals_are_complete():
+    st = steward_with(max_reclaim_per_pass=4096 * MB)
+    groups = [make_group(f"app-{i}.scope", 128 * MB, reclaimable=128 * MB)
+              for i in range(40)]
+    d = st.plan(make_snapshot(groups), force=True, cache_only=True)["decision"]
+    assert len(d["targets"]) == 32 and d["target_count"] == 40
+    assert d["planned_bytes"] == 40 * 32 * MB
+    assert sum(t["requested_bytes"] for t in d["targets"]) == 32 * 32 * MB
+    assert d["planned_bytes"] <= d["requested_bytes"]
 
 
 def test_unreadable_after_value_is_not_treated_as_zero(tmp_path, monkeypatch):
@@ -383,6 +942,7 @@ def test_unreadable_after_value_is_not_treated_as_zero(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rk, "_read_int", flaky_read_int)
     action = steward.reclaim_from(group, 10 * MB)
+    assert action.outcome == "accounting-unavailable-after-write"
     assert action.freed == 0, (
         "an unreadable memory.current after the write was reported as if the "
         f"cgroup had emptied: {action.freed // MB}MB")
@@ -814,6 +1374,73 @@ def test_cache_only_reclaim_reports_the_full_amount(tmp_path, monkeypatch):
     action = steward.reclaim_from(group, 80 * MB)
     assert action.swapped_out == 0
     assert action.freed == 80 * MB, f"{action.freed // MB}MB"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup path fixture")
+def test_observation_cli_real_processes_never_write_fake_cgroup(tmp_path):
+    """Public CLI, not a mocked command handler; fake root prevents kernel I/O."""
+    import os
+    import subprocess
+    cfg = tmp_path / "config.json"
+    state = tmp_path / "state"
+    cgroot = tmp_path / "cgroups"
+    group = cgroot / "user.slice" / f"user-{os.getuid()}.slice" / "app-synthetic.scope"
+    group.mkdir(parents=True)
+    sentinel = group / "memory.reclaim"
+    sentinel.write_text("ORIGINAL-SENTINEL\n")
+    for name, value in {
+        "memory.current": str(1024 * MB),
+        "memory.stat": f"anon {512 * MB}\nfile {512 * MB}\ninactive_file {384 * MB}\n",
+        "memory.swap.max": "max", "memory.swap.current": "0", "pids.current": "1",
+    }.items():
+        (group / name).write_text(value)
+    original = json.dumps({"protected": ["test-preserve"], "max_reclaim_per_pass": 128 * MB})
+    cfg.write_text(original)
+    env = dict(os.environ, RAM_KEEPER_CONFIG=str(cfg), RAM_KEEPER_STATE_DIR=str(state),
+               RAM_KEEPER_CGROUP_ROOT=str(cgroot), PYTHONDONTWRITEBYTECODE="1")
+
+    def cli(*args, expected=0):
+        p = subprocess.run([sys.executable, str(PLUGIN / "helper" / "ram_keeper.py"), *args],
+                           env=env, cwd=tmp_path, capture_output=True, text=True, timeout=20)
+        assert p.returncode == expected, (args, p.returncode, p.stderr[:200])
+        assert sentinel.read_text() == "ORIGINAL-SENTINEL\n"
+        return json.loads(p.stdout) if expected == 0 else None
+
+    def no_actual_effect(result):
+        assert result["acted"] is False
+        assert result["freed"] == result["swapped_out"] == 0
+        assert result["actions"] == []
+        assert result["decision"]["planned_bytes"] > 0
+        assert all(t["kind"] == "cache" for t in result["decision"]["targets"])
+
+    cli("--plan")
+    for flag in ("--relieve", "--sweep-cache"):
+        no_actual_effect(cli("--plan", flag))
+    assert not state.exists() and cfg.read_text() == original
+    cli("--plan", "--daemon", expected=2)
+    assert not state.exists() and cfg.read_text() == original
+    cli("--observe-only", "on")
+    assert json.loads(cfg.read_text())["observe_only"] is True
+    assert json.loads(cfg.read_text())["protected"] == ["test-preserve"]
+    before = {f: (f.read_bytes(), f.stat().st_mtime_ns) for f in tmp_path.rglob("*") if f.is_file()}
+    for flag in ("--relieve", "--sweep-cache"):
+        result = cli(flag)
+        assert result["observe_only"] is True
+        no_actual_effect(result)
+        assert {f: (f.read_bytes(), f.stat().st_mtime_ns) for f in tmp_path.rglob("*") if f.is_file()} == before
+    cli("--observe-only", "off", "--relieve", expected=2)
+    assert json.loads(cfg.read_text())["observe_only"] is True
+    cli("--pause", "indefinite")
+    cli("--resume")
+    assert cli("--once")["observe_only"] is True
+    cfg.write_text(original)
+    assert cli("--relieve")["observe_only"] is True
+    cfg.unlink()
+    assert cli("--sweep-cache")["observe_only"] is True
+    cfg.write_text(original)
+    cli("--observe-only", "off")
+    assert json.loads(cfg.read_text())["observe_only"] is False
+    assert not (state / "observe-only").exists()
 
 
 install_unittest_bridge(globals())

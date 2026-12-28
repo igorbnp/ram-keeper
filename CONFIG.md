@@ -42,6 +42,31 @@ lower. There's no reason to raise it — the daemon does nothing when healthy.
 |---|---|---|
 | `cache_first` | `true` | Drop page cache before touching anonymous memory. Set to `false` only if you're convinced the cache churn is hurting more than it helps — normally it never does. |
 
+### Observation mode
+
+`observe_only` defaults to `false` on a valid legacy configuration. Toggle it
+using the panel or the `--observe-only on|off` command. An unreadable or malformed
+configuration cannot authorize reclaim. An opt-in safety latch remains set even
+if the config is restored or deleted; only a verified explicit off clears it.
+Observation is independent of snooze
+and pause; resuming a pause does not turn it off. See
+[the observation contract](docs/observation-mode.md) for preview commands and
+transition/compatibility limits.
+
+## Swap and request safety
+
+Anonymous reclaim requires a complete, readable swap inventory and verified
+headroom on higher-priority zram devices when disk swap is active, and a valid
+full PSI reading below the abort threshold. The service refreshes these checks
+immediately before anonymous requests, uses a 64 MiB logical margin per device
+in its estimate, and charges accepted
+or partial requests against the full per-pass and per-victim budget, even when
+post-write accounting cannot be read. It does not alter swap priorities or
+reserve space in the kernel. If `swappiness=0` is rejected, the cache-only
+operation does not retry with the default swap policy. The pass lock prevents
+manual and automated passes overlapping; target identity and current memory
+are checked before each write. This cannot make kernel activity atomic.
+
 ## Why `max_victim_fraction` exists
 
 It is not a tuning knob; it is a safety limit, and it exists because of a

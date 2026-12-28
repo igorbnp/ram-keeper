@@ -67,10 +67,9 @@ manufacture urgency.
 
 **It tells you the difference between fast swap and slow swap.** Every monitor
 shows one combined "swap: 40%" figure, which is actively misleading. A full
-`zram` device is *compressed RAM*: it costs CPU and nothing else. Five percent of
-a disk swapfile is a machine you can feel. The panel lists them separately and
-deliberately does not flag `zram` as a problem at any fill level, because a
-"90% full" zram is a healthy zram.
+`zram` device stores compressed data in RAM. Compression has CPU and physical
+memory costs; disk-backed swap adds storage I/O. The panel lists the two
+separately instead of turning a single utilization percentage into a warning.
 
 **It reports what actually happened, not what the kernel counted.** Moving 300 MB
 of anonymous memory into `zram` at a measured 4.4× compression ratio consumes
@@ -106,15 +105,14 @@ reclaimable page cache, so it reads near zero on a completely healthy machine.
 Cheapest and least visible first:
 
 1. **Page cache** — files the system read but hasn't needed again. Dropping it
-   costs nothing; the next read just hits the disk once. Invisible to running
-   apps.
+   can be cheap, but an app that needs those pages again has to read them.
+   The goal is responsiveness, not an empty cache.
 2. **Anonymous memory → zram** — app heaps and stacks, moved into the
-   compressed-RAM swap device. Costs a little CPU, no disk I/O, and the app
-   never knows. A process that touches the memory again gets it back at
-   compression speed.
-3. **Anonymous memory → disk swap** — last resort. The `/swap/swapfile` is
-   still there as a safety net for the case where zram is itself full, but
-   reclaim deliberately prefers zram (see `CONFIG.md`).
+   compressed-RAM swap device when there is verified zram headroom and
+   priority. Compression and later faults still cost time.
+3. **Stop proactive anonymous reclaim** when zram is not eligible. Disk swap
+   remains a kernel-managed safety net, not a Ram Keeper target. Swap priority
+   and snapshot headroom are guards, not an atomic reservation (see `CONFIG.md`).
 
 A cgroup with `MemorySwapMax=0` can never return anonymous memory, so it is
 skipped in the swap pass rather than asked every time — otherwise each pass
@@ -176,9 +174,15 @@ desktop session:
 | `grep`, `md5sum` | the notifier only | coreutils / Arch |
 | `omarchy-notification-send` | desktop alerts | Omarchy |
 
-The daemon requires cgroup v2. It moves anonymous memory only when a zram
-device still has free space (more than 64 MB). If zram is missing or full,
-that pass does not run, so apps are not pushed onto the disk swapfile.
+The daemon requires cgroup v2. Before requesting anonymous reclaim, it checks that zram has headroom
+above a 64 MiB per-device reserve. If disk swap is active, only zram with
+a verified higher priority contributes to the request limit; ties, unknown
+disk priorities, or no eligible space do not authorize an anonymous pass.
+The limit uses a snapshot, not a kernel reservation against concurrent use.
+Before each anonymous request, refresh the zram/pressure checks; unreadable
+full PSI suppresses anonymous reclaim. Each pass also checks the current
+cgroup identity, leaf status, resident bytes, and protection, and a local lock
+prevents overlapping automatic/manual reclaim passes.
 `install.sh` warns when `zram0` is absent.
 
 ## Install
@@ -230,28 +234,44 @@ only writes `memory.reclaim` inside cgroups it already owns.
 
 Click the bar widget (or `omarchy-shell io.github.igorbnp.ram-keeper toggle`). It shows:
 
-- **Headline** — `Healthy · 42% free`, with the state as the first word.
-- **Memory bar** — one strip split into Apps / Cache / Free, because reading
-  proportions off one bar is faster than reading three numbers. The split sums
-  exactly to `MemTotal`; if the cache breakdown is unavailable, the panel says
-  so instead of inventing a split.
+- **Headline** — health and available memory, with the state as the first word.
+- **Capacity ruler** — a single calibrated 0–100% display of available RAM,
+  with numerical headroom and status. The physical breakdown (Apps / Cache /
+  Unused) lives under Show details; it sums to `MemTotal`, or reports unavailable
+  if the underlying reading is absent. `Available` includes cache the kernel
+  may reclaim; `Unused` is the physical free-memory segment.
+- **Last intervention** — a measured aggregate and relative time when a record
+  exists, never a fabricated event or an attribution to an individual app.
 - **Free memory now** — act once, on demand.
-- **Drop cache** — the manual version of the cheap pass.
+- **Show details** (or `D` while the panel is focused) — pressure, swap, app
+  protections, pause/snooze and **Drop cache**. The everyday view does not need
+  to show every diagnostic. Cache-only reclaim never retries without the kernel
+  restriction.
 - **Memory stall** — the PSI number, which is the honest answer to "is this
   machine actually struggling". `None` means a valid zero-pressure reading;
   `Unavailable` means the kernel could not provide a readable PSI signal.
 - **Swap rows** — disk swap and zram listed separately, and zram is explicitly
   *not* flagged red when it's full, because a full zram is compressed RAM, not
   a performance cliff.
-- **Available to reclaim** — the processes the daemon would take from, largest
-  first, with their sizes.
+- **Available to reclaim** — potential eligible pages per process, not promised
+  freed bytes. Without verified anonymous headroom, only cache is eligible.
 - **Never reclaimed** — what's protected and why it's still listed: Hyprland,
   the shell, PipeWire, Syncthing, Ollama, the Hermes gateway, SIA, and the
   daemon. A name protects that unit only: `syncthing` does not cover
   `syncthing-server`, and `hermes` does not cover `hermes-gateway` (that one
   is listed on its own). Transparency about what it's choosing not to touch.
 
-Right-click the bar widget to toggle the percentage on and off.
+Right-click the bar widget to toggle the percentage on and off. See
+[design research](docs/design-research.md) for the comparative study and
+criteria for live validation.
+
+## Observation mode
+
+Inspect the existing policy without requesting reclaim. An explicit observation
+setting persists across restarts, and even manual actions are previews while
+that mode is enabled. Use `--plan` for a read-only, one-shot decision in either
+mode. See [observation-mode contract and commands](docs/observation-mode.md) for
+what is and is not measured.
 
 ## Verify it's working
 
@@ -281,9 +301,11 @@ one that names them.
   started has no trend and says `Steady`. This is inherent: a trend needs
   samples. The panel shows `Steady — nothing is trending` rather than a blank.
 - **The "freed" figure depends on the live zram compression ratio**, which
-  varies with the data. Highly compressible memory (zeros, sparse buffers)
-  inflates it; incompressible data deflates it. The ratio is read from
-  `/sys/block/zram0/mm_stat` at the time of each pass, not assumed.
+  varies with the data. Use the least optimistic observed active-device ratio;
+  if no usable ratio is measured, assume no compression benefit. If swap
+  accounting cannot be read, do not credit the request as memory freed. This
+  is still an estimate, not a physical RAM reservation or an attribution of
+  total reclaimed bytes to one app.
 - **`per-cgroup PSI` is not used**, because `cgroup.pressure` is not populated
   on all kernels — on the kernel this was developed against (7.2.5) every
   cgroup reports a bare `"1"`. Victims are scored by `memory.current` and
@@ -314,8 +336,9 @@ one that names them.
   clicking it on a healthy desktop swapped out Chromium and the Hyprland
   launcher: 658 MB into zram for no memory benefit, under a button labelled
   "Drop cache". It is now cache-only, and the cache write asks the kernel for
-  `swappiness=0`. If that kernel rejects the token, the same write is retried
-  as a plain byte count.
+  `swappiness=0`. If the kernel rejects that request, the cache sweep skips the
+  cgroup and reports the limitation instead of retrying with the default
+  policy, which could also swap application memory.
 - **The first version of this plugin killed a browser, and only sustained load
   revealed it.** The anon pass asked a cgroup for as much as all of its
   anonymous memory; under continuous load that became a 1.5 GB request against a

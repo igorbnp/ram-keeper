@@ -14,7 +14,7 @@ function check(name, cond, detail) {
 
 // A fixed snapshot, shaped like real daemon output.
 const snap = M.parseSnapshot(JSON.stringify({
-  state: "ok", free_percent: 38.3,
+  state: "ok", free_percent: 38.3, anon_reclaim_budget_bytes: 1024*1024*1024,
   mem_total: 8026562560, mem_available: 3073976832,
   mem_used: 4952585728, anon_and_kernel: 1665888256, cached: 2347696128,
   zram: {
@@ -59,6 +59,47 @@ check("has mem_total", snap && snap.mem_total > 0);
 check("rejects garbage", M.parseSnapshot("not json") === null);
 check("rejects empty", M.parseSnapshot("") === null);
 check("rejects a non-snapshot object", M.parseSnapshot('{"hello":1}') === null);
+const goodReading = {state:"ok", mem_total:8192, mem_available:4096, free_percent:50, checked_at:1791253790};
+for (const [label, change] of [
+  ["unrecognized state", {state:"garbage"}],
+  ["missing state", {state:undefined}],
+  ["reading explicitly invalid", {memory_reading_valid:false}],
+  ["available missing", {mem_available:undefined}],
+  ["available out of range", {mem_available:8193}],
+  ["percent out of range", {free_percent:150}],
+  ["percent inconsistent with bytes", {free_percent:10}],
+  ["percentage array", {free_percent:[50]}]
+]) {
+  const reading=M.parseSnapshot(JSON.stringify({...goodReading,...change}));
+  check("malformed fresh reading is unknown: "+label,
+    reading && reading.checked_at===goodReading.checked_at && M.isUnknown(reading.state)
+    && M.barLabel(reading)==="--" && !/nothing needed|healthy/i.test(M.watchLine(reading,true)));
+}
+for (const total of [null, [], [8192], 0, "bad"]) {
+  const reading=M.parseSnapshot(JSON.stringify({...goodReading,mem_total:total}));
+  check("fresh envelope invalid total hides last healthy read: "+JSON.stringify(total),
+    reading && reading.checked_at===goodReading.checked_at && M.isUnknown(reading.state) && M.barLabel(reading)==="--");
+}
+for (const invalid of ["false", 0, [], {}]) {
+  const reading=M.parseSnapshot(JSON.stringify({...goodReading,memory_reading_valid:invalid}));
+  check("malformed validity flag cannot report healthy: "+JSON.stringify(invalid),
+    reading && M.isUnknown(reading.state));
+}
+check("malformed breakdown flag disables only the breakdown",
+  (()=>{const s=M.parseSnapshot(JSON.stringify({...goodReading,memory_breakdown_valid:"false"}));return s.state==="ok"&&M.memorySegments(s).length===0;})());
+const unknownPoison=M.parseSnapshot(JSON.stringify({...goodReading,state:"unknown",memory_reading_valid:false,free_percent:150,anon_reclaim_budget_bytes:1000}));
+check("explicit unknown producer cannot leak stale numeric status",
+ unknownPoison && unknownPoison.free_percent===null && unknownPoison.mem_available===null && unknownPoison.anon_reclaim_budget_bytes===0);
+const badMeta=M.parseSnapshot(JSON.stringify({...goodReading,version:{toString:null,valueOf:null},checked_at:[],interval_idle:{valueOf:null},paused:"false"}));
+check("snapshot metadata is not coercible or actionable",
+ badMeta && badMeta.version===undefined && badMeta.checked_at===undefined && badMeta.interval_idle===undefined && badMeta.paused===undefined);
+const goodMeta=M.parseSnapshot(JSON.stringify({...goodReading,version:"1.2.2",interval_idle:20,paused:false}));
+check("valid version, heartbeat, idle and pause metadata preserved",
+ goodMeta && goodMeta.version==="1.2.2"&&goodMeta.checked_at===goodReading.checked_at&&goodMeta.interval_idle===20&&goodMeta.paused===false);
+
+check("a normal reading still parses", M.parseSnapshot(JSON.stringify(goodReading)).state==="ok");
+check("a rounded tenth-percent reading remains valid", M.parseSnapshot(JSON.stringify({...goodReading,mem_available:4093,free_percent:50.0})).state==="ok");
+
 check("parseJsonLine skips non-JSON lines", M.parseJsonLine("some log noise") === null);
 
 console.log("\n== formatting ==");
@@ -98,7 +139,7 @@ check("ok -> Healthy", M.stateLabel("ok") === "Healthy");
 check("tight -> Low", M.stateLabel("tight") === "Low");
 check("critical -> Critical", M.stateLabel("critical") === "Critical");
 check("stalling -> Stalling", M.stateLabel("stalling") === "Stalling");
-check("unknown state is safe", M.stateLabel(undefined) === "Healthy");
+check("unrecognized state never claims Healthy", M.stateLabel(undefined) === "No reading" && M.isUnknown("garbage"));
 check("only critical is urgent", M.isUrgent("critical") && !M.isUrgent("tight") && !M.isUrgent("ok"));
 check("tight and stalling warn", M.isWarning("tight") && M.isWarning("stalling") && !M.isWarning("ok"));
 check("glyphs differ per state",
@@ -145,11 +186,46 @@ const blocked = {
   state: "critical",
   relief: { acted: false, skipped_anon: "no-zram-room" }
 };
-check("a blocked swap is not called reclaiming",
-  M.watchLine(blocked, true).indexOf("disk swap") >= 0
-  && M.watchLine(blocked, true).indexOf("reclaiming now") < 0);
-check("a manual result does not call a blocked swap comfortable",
-  M.summaryLine({ acted: false, skipped_anon: "no-zram-room" }).indexOf("disk swap") >= 0);
+const split = {state:"ok", mem_total:8*1024**3, mem_available:3*1024**3, mem_used:6*1024**3,
+  anon_and_kernel:4*1024**3, cached:2*1024**3, free_percent:37.5};
+check("available headroom and unused physical pages have distinct labels",
+  M.barTooltip(split).startsWith("38% memory available")
+  && M.memorySegments(split).some(row => row.label === "Unused" && row.bytes === 2*1024**3));
+check("a stopped daemon without a pause marker is not labelled paused",
+  M.watchLine({state:"ok",paused:false},false) === "Automatic protection is not running");
+check("an explicit pause still identifies the user's pause",
+  /paused/i.test(M.watchLine({state:"ok",paused:true},false)));
+const blockedLine = M.watchLine(blocked, true);
+check("a refused anonymous pass does not infer what the kernel swapped",
+  /zram/i.test(blockedLine) && /skipped/i.test(blockedLine)
+  && !/disk swap|reclaiming now|dropped cache/i.test(blockedLine));
+check("a partially successful pass reports only measured bytes",
+  M.summaryLine({acted:true, freed:1024*1024, skipped_anon:"no-zram-room"})
+    === "freed 1.0 MB · App-memory reclaim skipped: no eligible zram space.");
+check("watching a partial pass does not claim that cache was dropped",
+  !/dropped cache|disk swap/i.test(M.watchLine({state:"tight",
+    relief:{acted:true,skipped_anon:"no-zram-room"}},true)));
+const unsupported = "Kernel rejected cache-only reclaim; no unrestricted retry was made";
+check("a cache-only refusal survives both full and compact results",
+  /not supported/i.test(M.summaryLine({acted:false,actions:[{outcome:"cache-only-unsupported"}]}))
+  && /not supported/i.test(M.watchLine({state:"ok",relief:{acted:false,reason:unsupported}},true)));
+check("partial and unrelated errors do not claim every cache request was unsupported",
+  !/not supported/i.test(M.summaryLine({acted:false,actions:[
+    {outcome:"cache-only-unsupported"}, {outcome:"permission-denied"}]})));
+const unmeasured = { outcome: "accounting-unavailable-after-write" };
+const unread = M.summaryLine({acted:false,actions:[unmeasured]});
+const partial = M.summaryLine({acted:true,freed:1048576,actions:[unmeasured,{outcome:"ok"}]});
+check("missing post-write counters don't infer zero or a gain",
+  /could not be measured/.test(unread) && !/no memory reclaimed|freed|MB|GB/i.test(unread));
+check("partial observations report measured bytes and acknowledge the gap",
+  /freed 1.0 MB/.test(partial) && /could not be measured/.test(partial));
+check("denied requests get an actionable result without suggesting more privilege",
+  /permission denied/i.test(M.summaryLine({acted:false,actions:[{outcome:"denied"}]})));
+check("unreadable source is not presented as completed work",
+  /unavailable/i.test(M.summaryLine({acted:false,reason:"memory reading unavailable; refusing to reclaim"})));
+for (const state of ["critical","tight","stalling","trending"]) {
+  check("no false all-clear for " + state, !/nothing needed|comfortable/i.test(M.watchLine({state},true)));
+}
 const heldLine = M.watchLine({
   state: "critical",
   held_by: ["ollama", "hermes"],
@@ -231,10 +307,10 @@ check("trending is a warning", M.isWarning("trending") === true);
 
 console.log("\n== result summary ==");
 check("no-action result reads as nothing to do",
-  M.summaryLine({ acted: false }) === "Nothing to do — memory is comfortable");
+  M.summaryLine({ acted: false }) === "No memory reclaimed");
 check("action result reports freed and swapped",
   M.summaryLine({ acted: true, freed: 1073741824, swapped_out: 536870912 })
-    === "freed 1.00 GB · moved 512 MB to zram",
+    === "freed 1.00 GB · 512 MB swapped out",
   M.summaryLine({ acted: true, freed: 1073741824, swapped_out: 536870912 }));
 check("null result is safe", M.summaryLine(null) === "");
 check("empty action output is not a comfortable result", M.parseResult("") === null);
@@ -242,8 +318,25 @@ check("blank action output is not a comfortable result", M.parseResult("   ") ==
 
 console.log("\n== candidates are ordered by what we would actually recover ==");
 const MB = 1024 * 1024;
+const limitedGroups=[{name:"anon-heavy.scope",label:"Anon",current:500*MB,anon:500*MB,reclaimable:0,swapable:true,protected:false},
+ {name:"mixed.scope",label:"Mixed",current:300*MB,anon:260*MB,reclaimable:100*MB,swapable:true,protected:false}];
+check("no eligible zram headroom does not advertise anonymous pages",
+ M.reclaimableGroups({anon_reclaim_budget_bytes:0,groups:limitedGroups}).length===1
+ && M.reclaimableGroups({anon_reclaim_budget_bytes:0,groups:limitedGroups})[0].give===100*MB);
+check("coercible string is not a verified anonymous budget",
+ M.reclaimableGroups({anon_reclaim_budget_bytes:"500000000",groups:limitedGroups}).length===1);
+check("explicit unknown snapshot suppresses reclaim rows",
+ M.reclaimableGroups({state:"unknown",anon_reclaim_budget_bytes:500*MB,groups:limitedGroups}).length===0);
+check("legacy snapshot without verified anon budget counts cache only",
+ M.reclaimableGroups({groups:limitedGroups}).length===1);
+check("eligible pages are bounded by headroom and observed resident bytes",
+ M.reclaimableGroups({anon_reclaim_budget_bytes:500*MB,groups:limitedGroups}).find(r=>r.key==="mixed.scope").give===300*MB);
+check("eligible pages are not advertised as actual bytes freed",
+ /eligible/i.test(M.reclaimableGroups({anon_reclaim_budget_bytes:100*MB,groups:limitedGroups})[0].subLabel)
+ && !/can free/i.test(M.reclaimableGroups({anon_reclaim_budget_bytes:100*MB,groups:limitedGroups})[0].subLabel));
+
 const orderSnap = {
-  mem_total: 8000 * MB, groups: [
+  mem_total: 8000 * MB, anon_reclaim_budget_bytes: 1000 * MB, groups: [
     { name: "app-big-idle-1.scope", label: "big-idle", current: 2000 * MB,
       anon: 100 * MB, reclaimable: 50 * MB, protected: false, swapable: true },
     { name: "app-small-hungry-1.scope", label: "small-hungry", current: 500 * MB,
@@ -286,7 +379,7 @@ check("two 10KB numeric strings do not concatenate above 64MB",
                anon: "10000", reclaimable: "10000", swapable: true, protected: false }]
   }).length === 0);
 const coercedVictim = M.reclaimableGroups({
-  groups: [{ name: "str.scope", label: "str", current: "500000000",
+  anon_reclaim_budget_bytes: 500 * MB, groups: [{ name: "str.scope", label: "str", current: "500000000",
              anon: "400000000", reclaimable: "100000000", swapable: true, protected: false }]
 });
 check("numeric strings in groups coerce to numbers",
@@ -392,19 +485,95 @@ const impact = M.sessionImpactRow({
     last_relief_ts: 1799999820, last_relief_bytes: 210 * MB, last_relief_label: "Chromium"
   }
 }, 1800000000);
-check("sessionImpactRow formats saved total, actions, culprit, and age",
+const planTime = 1800000000;
+const plannedDecision = {
+  mode: "observe", reason: "Low available memory", requested_bytes: 512*1048576,
+  planned_bytes: 256*1048576, target_count:1, targets: [{label:"Browser",kind:"cache",requested_bytes:256*1048576}],
+  blocked_reason: "", checked_at: planTime
+};
+const planEnvelope = {observe_only:true,acted:false,freed:0,actions:[],decision:plannedDecision};
+check("observation requires exact booleans; absent and malformed never imply active",
+  M.observationMode({observe_only:true})==="observe" && M.observationMode({observe_only:false})==="active"
+  && M.observationMode({})==="unknown" && M.observationMode({observe_only:"false"})==="unknown");
+check("preview plan bytes are not measured gains",
+  M.previewDecision(planEnvelope).plannedBytes===256*1048576
+  && /planned.*no memory changes/.test(M.summaryLine(planEnvelope))
+  && !/freed|saved/.test(M.summaryLine(planEnvelope)));
+check("active config may explicitly preview without writes",
+  M.previewDecision({...planEnvelope,observe_only:false})!==null);
+check("decision rejects inconsistent sums, mode, missing and negative fields",
+  M.decisionInfo({...plannedDecision,planned_bytes:512*1048576})===null
+  && M.decisionInfo({...plannedDecision,mode:"invalid"})===null
+  && M.decisionInfo({...plannedDecision,requested_bytes:-1})===null
+  && M.decisionInfo({...plannedDecision,targets:null})===null
+  && M.snapshotDecision({observe_only:false,decision:plannedDecision})===null);
+check("preview must report zero writes and gains; malicious envelopes are rejected",
+  M.previewDecision({...planEnvelope,acted:true})===null
+  && M.previewDecision({...planEnvelope,freed:1})===null
+  && M.previewDecision({...planEnvelope,swapped_out:10})===null
+  && M.previewDecision({...planEnvelope,actions:[{}]})===null
+  && M.previewDecision({...planEnvelope,observe_only:"true"})===null);
+const limitedTargets = Array.from({length:32},(_,i)=>({label:"Target "+i,kind:"cache",requested_bytes:1}));
+check("bounded truncated plan accepts count but no fabricated target values",
+  M.decisionInfo({...plannedDecision,requested_bytes:40,planned_bytes:40,target_count:40,targets:limitedTargets}).targetCount===40
+  && M.decisionInfo({...plannedDecision,requested_bytes:40,planned_bytes:40,target_count:32,targets:limitedTargets})===null
+  && M.decisionInfo({...plannedDecision,requested_bytes:32,planned_bytes:32,target_count:40,targets:limitedTargets})===null);
+check("observation confirms only installed version and coherent no-write decision",
+  M.confirmedObservationMode({version:"1.0.0",checked_at:planTime,observe_only:true,decision:plannedDecision,relief:{acted:false,freed:0}},"1.0.0")==="observe"
+  && M.confirmedObservationMode({version:"1.0.0",checked_at:planTime,observe_only:true,decision:plannedDecision,relief:{acted:false,freed:0}},"2.0.0")==="unknown"
+  && M.confirmedObservationMode({version:"1.0.0",checked_at:planTime,observe_only:true,decision:{...plannedDecision,mode:"active"},relief:{acted:false,freed:0}},"1.0.0")==="unknown"
+  && M.confirmedObservationMode({version:"1.0.0",checked_at:planTime,observe_only:true,decision:plannedDecision,relief:{acted:true,freed:1}},"1.0.0")==="unknown");
+check("decision labels are friendly and duplicate block reasons suppressed",
+  M.decisionReasonLabel("no pressure (state=ok, free=37.5%)")==="No memory pressure was detected."
+  && /configured target 18%/.test(M.decisionReasonLabel("state=ok, free=37.5%, target=18%"))
+  && /zram/.test(M.decisionReasonLabel("no-zram-room"))
+  && M.decisionInfo({...plannedDecision,reason:"paused",blocked_reason:"paused"}).blockedLabel===""
+  && M.decisionReasonLabel("unknown future reason")==="unknown future reason");
+check("valid zero plan does not fabricate a target",
+  M.decisionInfo({...plannedDecision,requested_bytes:0,planned_bytes:0,target_count:0,targets:[]})!==null);
+check("sessionImpactRow formats totals and age without attributing a pass to one app",
   impact !== null && /Saved 1\.46 GB/.test(impact.text) && /6 actions/.test(impact.text)
-  && /210 MB \(Chromium\) freed 3 min ago/.test(impact.text),
+  && /210 MB reclaimed 3 min ago/.test(impact.text) && !/Chromium/.test(impact.text),
   impact && impact.text);
+check("last intervention and session summary remain separate",
+  impact.summary.includes("Saved") && impact.lastLabel.includes("reclaimed ")
+  && !impact.summary.includes("reclaimed ") && !impact.lastLabel.includes("("));
+check("no last intervention is invented without a timestamp",
+  M.sessionImpactRow({session_stats: { actions: 1, bytes_freed: 32 }}, 1800000000).lastLabel === "");
 
 const thrashVictim = M.reclaimableGroups({
-  groups: [{ name: "app-heavy.scope", label: "Heavy", current: 600 * MB,
+  anon_reclaim_budget_bytes: 500 * MB, groups: [{ name: "app-heavy.scope", label: "Heavy", current: 600 * MB,
              anon: 300 * MB, reclaimable: 100 * MB, swapable: true, protected: false, thrashing: true }]
 });
 check("reclaimableGroups surfaces giveLabel and thrashing badge",
   thrashVictim.length === 1 && thrashVictim[0].thrashing === true
-  && thrashVictim[0].subLabel === "can free 400 MB · thrashing",
+  && thrashVictim[0].subLabel === "100 MB eligible · thrashing",
   thrashVictim[0] && thrashVictim[0].subLabel);
+
+console.log("\n== hostile nested JSON must never coerce objects ==");
+// A syntactically valid JSON object can shadow its conversion methods. This
+// previously threw TypeError on a fresh state.json despite parseSnapshot passing.
+const poison = JSON.parse('{"valueOf":null,"toString":null}');
+const poisoned = {state:"ok",mem_total:8192,mem_available:4096,free_percent:50,
+  checked_at:1,mem_used:poison,anon_and_kernel:poison,cached:poison,
+  forecast:{rate_bytes_per_sec:poison,horizon_seconds:poison,confidence:poison},
+  zram:{devices:[{name:poison,size:100,used:10}]},
+  groups:[{name:poison,label:poison,current:500e6,reclaimable:100e6,anon:0,protected:false}],
+  paused:true,paused_until:poison};
+const hostileCalls={formatBytes:poison,memoryParts:poisoned,memorySegments:poisoned,
+  memoryPercentages:poisoned,forecastRow:poisoned.forecast,forecastForSnapshot:poisoned,
+  horizonLabel:poison,reclaimableGroups:poisoned,swapRows:poisoned,parsePauseState:poisoned,
+  watchLine:poisoned,trendArrow:poisoned,barLabel:poisoned,barTooltip:poisoned,
+  heroMeta:poisoned,parseResult:poison,parseJsonLine:poison};
+for (const [fn,input] of Object.entries(hostileCalls)) {
+  let threw=false;
+  try { M[fn](input,true); } catch (_) { threw=true; }
+  check("nested hostile object cannot throw in "+fn,!threw);
+}
+check("malformed cgroup identity cannot create an actionable row",
+  M.reclaimableGroups(poisoned).every(row=>row.action===""));
+check("legacy disk swap with zram in filename is not RAM",
+  M.swapRows({zram:{devices:[{name:"/swap/zram-backup.swap",type:"file",size:1000,used:500}]}})[0].isZram===false);
 
 console.log("\n== hostile snapshots must never throw ==");
 let seed = 1234567;
@@ -500,7 +669,7 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
         depth--;
         if (depth === 0) {
           return src.slice(start, i + 1)
-            .replace(/\(([^)]*)\)\s*:\s*\w+/, (_, args) => "(" + args.replace(/:\s*\w+/g, "") + ")");
+            .replace(/^(function\s+\w+\()([^)]*)\)\s*:\s*\w+/, (_, prefix, args) => prefix + args.replace(/:\s*\w+/g, "") + ")");
         }
       }
     }
@@ -526,7 +695,7 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
 
   function makeServiceHarness() {
     const makeProc = () => ({ running: false, command: [], spawns: 0, onExited: null });
-    const makeTimer = () => ({ restarted: 0, restart() { this.restarted++; } });
+    const makeTimer = () => ({ restarted: 0, stopped: 0, restart() { this.restarted++; }, stop() { this.stopped++; } });
     const ctx = {
       Model: M,
       Date, Math, Number, String, JSON, Boolean, parseInt, isFinite, NaN,
@@ -538,6 +707,8 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
       pauseRead: makeProc(),
       versionRestart: makeProc(),
       actionDoneTimer: makeTimer(),
+      actionFinalizeTimer: makeTimer(),
+      observationConfirmTimer: makeTimer(),
       daemonCheckTimer: makeTimer(),
       postStartRefreshTimer: makeTimer(),
       protectRefreshTimer: makeTimer(),
@@ -557,9 +728,22 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
         busy: false,
         activeAction: "",
         lastResult: "",
+        observationMode: "unknown",
+        observationHeartbeat: 0,
+        observationSeenStamp: 0,
+        observationPending: false,
+        observationExpected: false,
+        observationCommandConfirmed: false,
+        observationFloor: 0,
+        pendingActionResult: null,
+        actionOutputDone: false,
+        actionExitCode: null,
+        previewDecision: null,
         daemonUp: false,
         pausedByUser: false,
         pauseKnown: true,
+        startupPauseGuard: 0,
+        maxObservedHeartbeat: 0,
         versionRestarted: false,
         lastHeartbeat: 0,
         pollTicks: 1,
@@ -579,7 +763,7 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
         listVerb: "release"
       }
     };
-    for (const k of ["manifestReader", "stateReader", "protectProc", "daemonCtlProc", "pauseRead", "versionRestart"]) {
+    for (const k of ["manifestReader", "stateReader", "actionProc", "protectProc", "daemonCtlProc", "pauseRead", "versionRestart"]) {
       let running = false;
       Object.defineProperty(ctx[k], "running", {
         get() { return running; },
@@ -588,10 +772,14 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
     }
     vm.createContext(ctx);
     const fnNames = [
-      "function refresh()", "function applySnapshot(", "function considerVersionRestart()",
+      "function refresh()", "function applySnapshot(", "function _applyObservationSnapshot(",
+      "function _expireObservation()", "function _startAction(", "function _finishAction(",
+      "function _collectAction(", "function _recordActionExit(", "function _maybeFinishAction()",
+      "function setObservationMode(", "function preview(", "function relieve()", "function sweep()",
+      "function considerVersionRestart()",
       "function refreshManifest()", "function applyManifest(", "function protect(",
       "function unprotect(", "function _parseMinutesArg(", "function _requestCtl(",
-      "function _beginCtl(", "function snoozeDaemon(", "function pauseDaemon()",
+      "function _beginCtl(", "function _controlFailed(", "function snoozeDaemon(", "function pauseDaemon()",
       "function resumeDaemon()", "function startDaemon()", "function stopDaemon()",
       "function daemonActive()", "function noteHeartbeat()", "function status()"
     ];
@@ -608,6 +796,111 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
     return ctx;
   }
 
+  // Mode acknowledgement is distinct from a fresh daemon reading. Execute
+  // the actual Service methods extracted above, with synthetic processes only.
+  const obs = makeServiceHarness();
+  const osvc = obs.root;
+  const nowObs = Date.now()/1000;
+  const modeFrame=(stamp,observe,overrides={})=>({checked_at:stamp,version:"1.0.0",observe_only:observe,
+    decision:{...plannedDecision,mode:observe?"observe":"active",checked_at:stamp},relief:{acted:false,freed:0},...overrides});
+  osvc.daemonUp = true;
+  osvc.diskVersion = "1.0.0";
+  osvc._applyObservationSnapshot(modeFrame(nowObs-2,false),nowObs);
+  check("fresh explicit active mode accepted", osvc.observationMode==="active");
+  osvc.setObservationMode(true);
+  check("mode command uses explicit on argv and mode stays unconfirmed",
+    obs.actionProc.command.slice(-2).join(" ")==="--observe-only on"
+    && osvc.observationPending && osvc.observationMode==="unknown");
+  const commandCount=obs.actionProc.spawns;
+  osvc.relieve(); osvc.setObservationMode(false);
+  check("pending mode gates reclaim and second toggle", obs.actionProc.spawns===commandCount);
+  osvc._applyObservationSnapshot(modeFrame(nowObs-1,true),nowObs);
+  check("matching early frame cannot confirm pending CLI",osvc.observationPending);
+  obs.actionProc.running=false;
+  osvc._recordActionExit(0);
+  check("process exit alone cannot confirm mode",osvc.busy && osvc.observationPending);
+  osvc._collectAction('{"observe_only":true}');
+  check("durable config receipt still waits for daemon",osvc.observationPending
+    && osvc.observationCommandConfirmed && osvc.observationMode==="unknown");
+  const floor=osvc.observationFloor;
+  osvc._applyObservationSnapshot(modeFrame(floor-0.1,true),floor+1);
+  check("late older matching frame cannot confirm",osvc.observationPending);
+  osvc._applyObservationSnapshot(modeFrame(floor+0.1,false),floor+1);
+  check("fresh mismatched frame cannot confirm",osvc.observationPending);
+  osvc._applyObservationSnapshot(modeFrame(floor+0.2,true),floor+1);
+  check("new matching frame confirms observation",!osvc.observationPending && osvc.observationMode==="observe");
+  osvc._applyObservationSnapshot(modeFrame(floor+0.15,false),floor+1);
+  check("stale active frame cannot roll back observed mode",osvc.observationMode==="observe");
+  osvc.relieve();
+  check("observe relieve dispatches only read-only plan",obs.actionProc.command.slice(-2).join(" ")==="--plan --relieve");
+  obs.actionProc.running=false;
+  osvc._collectAction(JSON.stringify(planEnvelope));
+  osvc._recordActionExit(0);
+  check("preview successful result has planned bytes and no gain",
+    osvc.previewDecision && osvc.previewDecision.plannedBytes===256*1048576
+    && /planned/.test(osvc.lastResult) && !/freed/.test(osvc.lastResult));
+  osvc.sweep();
+  check("observe sweep dispatches read-only cache plan",obs.actionProc.command.slice(-2).join(" ")==="--plan --sweep-cache");
+  obs.actionProc.running=false;
+  osvc._collectAction(JSON.stringify({...planEnvelope,freed:1}));
+  osvc._recordActionExit(0);
+  check("invalid preview rejected",osvc.previewDecision===null && /valid reclaim preview/.test(osvc.lastError));
+  osvc.setObservationMode(false);
+  check("explicit durable off argv",obs.actionProc.command.slice(-2).join(" ")==="--observe-only off");
+  obs.actionProc.running=false; osvc._collectAction('{"observe_only":true}'); osvc._recordActionExit(0);
+  check("wrong mode acknowledgement fails closed",osvc.observationMode==="unknown" && !osvc.observationPending);
+  osvc.relieve();
+  check("unknown mode cannot dispatch actual reclaim",obs.actionProc.command.slice(-2).join(" ")==="--plan --relieve");
+  function awaitingMode() {
+    const h=makeServiceHarness(), r=h.root, t=Date.now()/1000;
+    r.daemonUp=true; r.diskVersion="1.0.0";
+    r._applyObservationSnapshot(modeFrame(t-2,false),t);
+    r.setObservationMode(true);
+    return {h,r,t};
+  }
+  function ackMode(h,r) {
+    h.actionProc.running=false;
+    r._collectAction('{"observe_only":true}'); r._recordActionExit(0);
+  }
+  const beforeToggle=makeServiceHarness(), bt=beforeToggle.root, tb=Date.now()/1000;
+  bt.daemonUp=true; bt.diskVersion="1.0.0";
+  bt._applyObservationSnapshot(modeFrame(tb-1,false),tb);
+  bt._applyObservationSnapshot(modeFrame(tb+2,true),tb);
+  bt.setObservationMode(true);
+  check("future frame seen before mode request makes the current mode unconfirmed",
+    bt.observationMode==="unknown" && beforeToggle.actionProc.spawns===0);
+  bt._applyObservationSnapshot(modeFrame(tb+2,true),tb+3);
+  check("same future frame cannot become authoritative after wall clock catches up",bt.observationMode==="unknown");
+  let q=awaitingMode(), future=q.t+2;
+  q.r._applyObservationSnapshot(modeFrame(future,true),q.t);
+  ackMode(q.h,q.r);
+  q.r._applyObservationSnapshot(modeFrame(future,true),future+1);
+  check("future frame seen before ACK cannot confirm when its timestamp is replayed",q.r.observationPending && q.r.observationMode==="unknown");
+  q.r._applyObservationSnapshot(modeFrame(future+2,true),future+3);
+  check("strictly newer valid frame can confirm after future frame",q.r.observationMode==="observe" && !q.r.observationPending);
+  q=awaitingMode(); ackMode(q.h,q.r); future=q.r.observationFloor+2;
+  q.r._applyObservationSnapshot(modeFrame(future,true),future-1);
+  q.r._applyObservationSnapshot(modeFrame(future,true),future+1);
+  check("future frame seen after ACK cannot confirm on replay",q.r.observationPending && q.r.observationMode==="unknown");
+  q=awaitingMode();ackMode(q.h,q.r);
+  let t=q.r.observationFloor+1;
+  q.r._applyObservationSnapshot(modeFrame(t,true,{version:"0.9.0"}),t+1);
+  check("older daemon version cannot confirm observation",q.r.observationPending && q.r.observationMode==="unknown");
+  t+=1;
+  q.r._applyObservationSnapshot(modeFrame(t,true,{decision:{...plannedDecision,mode:"active"}}),t+1);
+  check("contradictory flag/decision cannot confirm observation",q.r.observationPending && q.r.observationMode==="unknown");
+  t+=1;
+  q.r._applyObservationSnapshot(modeFrame(t,true,{relief:{acted:true,freed:1}}),t+1);
+  check("contradictory actual reclaim cannot confirm observation",q.r.observationPending && q.r.observationMode==="unknown");
+  t+=1;
+  q.r._applyObservationSnapshot(modeFrame(t,true,{decision:{...plannedDecision,mode:"observe",checked_at:q.r.observationFloor-1}}),t+1);
+  check("new heartbeat with stale decision cannot confirm observation",q.r.observationPending && q.r.observationMode==="unknown");
+  t+=1;
+  q.r._applyObservationSnapshot(modeFrame(t,true,{decision:{...plannedDecision,mode:"observe",checked_at:t+2}}),t+1);
+  check("new heartbeat with future decision cannot confirm observation",q.r.observationPending && q.r.observationMode==="unknown");
+  t+=1;
+  q.r._applyObservationSnapshot(modeFrame(t,true),t+1);
+  check("new coherent installed-version zero-write snapshot confirms",q.r.observationMode==="observe" && !q.r.observationPending);
   // D-22: IpcHandler.status() before load never omits fields or reports 57-year age
   const h1 = makeServiceHarness();
   const stUnloaded = JSON.parse(h1.root.status());
@@ -731,8 +1024,14 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
   const hFb = makeServiceHarness();
   hFb.root.snoozeDaemon(30);
   hFb.daemonCtlProc.running = false; hFb.daemonCtlProc.onExited(2); // pre-v1.2 helper without --pause
-  check("pre-v1.2 pause fallback clears snoozeRemaining",
-    hFb.root.ctlStep === "pause-fallback-flag" && hFb.root.snoozeRemaining === 0);
+  check("pre-v1.2 timed pause refuses indefinite fallback",
+    !hFb.root.daemonCtlBusy && hFb.daemonCtlProc.spawns === 1
+    && /Could not pause/.test(hFb.root.lastError));
+  const hLegacyPause = makeServiceHarness();
+  hLegacyPause.root.pauseDaemon();
+  hLegacyPause.daemonCtlProc.running = false; hLegacyPause.daemonCtlProc.onExited(2);
+  check("pre-v1.2 explicitly indefinite pause retains compatibility fallback",
+    hLegacyPause.root.ctlStep === "pause-fallback-flag");
 
   const hC = makeServiceHarness();
   const t0 = tNow - 20;
@@ -758,6 +1057,125 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
   check("Attack D: late pauseRead exit does not overwrite active pause or start timer",
     hD.root.pausedByUser === true && hD.root.snoozed === true && hD.startDaemonTimer.restarted === 0);
 
+  // Lifecycle boundary: don't mutate a modern install on an ordinary CLI error.
+  const hModern = makeServiceHarness();
+  hModern.root.snoozeDaemon(30);
+  hModern.daemonCtlProc.running = false; hModern.daemonCtlProc.onExited(1);
+  check("failed modern timed snooze cannot silently stop the daemon indefinitely",
+    !hModern.root.daemonCtlBusy && hModern.daemonCtlProc.spawns === 1
+    && /Could not pause/.test(hModern.root.lastError));
+  const hResumeErr = makeServiceHarness();
+  hResumeErr.root.resumeDaemon();
+  hResumeErr.daemonCtlProc.running = false; hResumeErr.daemonCtlProc.onExited(1);
+  check("failed modern resume never removes the pause marker as a fallback",
+    !hResumeErr.root.daemonCtlBusy && hResumeErr.daemonCtlProc.spawns === 1
+    && /Could not resume/.test(hResumeErr.root.lastError));
+
+  // A stale older-version snapshot may arrive before the startup pause probe.
+  const hStartup = makeServiceHarness();
+  hStartup.root.pauseKnown = false;
+  hStartup.pauseRead.running = true;
+  hStartup.root.applyManifest(JSON.stringify({ version: "1.2.0" }));
+  hStartup.root.applySnapshot(JSON.stringify({ state: "ok", mem_total: 8e9, free_percent: 45,
+                                              checked_at: Date.now() / 1000, version: "1.1.0" }));
+  check("version update waits until startup pause probe completes",
+    hStartup.versionRestart.spawns === 0);
+  hStartup.pauseRead.running = false; hStartup.pauseRead.onExited(0);
+  check("a detected user pause prevents automatic version restart",
+    hStartup.root.pausedByUser && hStartup.versionRestart.spawns === 0);
+
+  // The marker wins over a stale report which is repeatedly read at startup.
+  const hStaleMarker = makeServiceHarness();
+  hStaleMarker.root.pauseKnown = false;
+  hStaleMarker.pauseRead.running = true;
+  hStaleMarker.root.applyManifest(JSON.stringify({ version: "1.2.0" }));
+  const oldPausedFalse = JSON.stringify({ state: "ok", mem_total: 8e9, free_percent: 40,
+                                          checked_at: Date.now() / 1000, version: "1.1.0", paused: false });
+  hStaleMarker.root.applySnapshot(oldPausedFalse);
+  hStaleMarker.pauseRead.running = false; hStaleMarker.pauseRead.onExited(0);
+  hStaleMarker.root.applySnapshot(oldPausedFalse);
+  check("old unpaused snapshot cannot override a newly read startup pause marker",
+    hStaleMarker.root.pausedByUser && hStaleMarker.versionRestart.spawns === 0);
+  const hMarkerFirst = makeServiceHarness();
+  hMarkerFirst.root.pauseKnown = false;
+  hMarkerFirst.root.applyManifest(JSON.stringify({ version: "1.2.0" }));
+  hMarkerFirst.pauseRead.onExited(0);
+  hMarkerFirst.root.applySnapshot(oldPausedFalse);
+  check("marker-first startup also ignores stale unpaused snapshot",
+    hMarkerFirst.root.pausedByUser && hMarkerFirst.versionRestart.spawns === 0);
+  const savedDateNow = Date.now;
+  try {
+    const freshNow = Date.now() / 1000 + 2;
+    Date.now = () => freshNow * 1000;
+    hStaleMarker.root.applySnapshot(JSON.stringify({ state: "ok", mem_total: 8e9, free_percent: 40,
+                                                    checked_at: freshNow, version: "1.1.0", paused: false }));
+    check("new authoritative heartbeat after a startup marker clears expired pause",
+      !hStaleMarker.root.pausedByUser && hStaleMarker.versionRestart.spawns === 1);
+  } finally { Date.now = savedDateNow; }
+
+  // Waiting for a future timestamp to become current is not fresh evidence:
+  // the same frame must not clear a marker after a clock step or skew.
+  const replayDateNow = Date.now;
+  try {
+    const t = Date.now() / 1000;
+    Date.now = () => t * 1000;
+    const futureFrame = JSON.stringify({ state: "ok", mem_total: 8e9, free_percent: 40,
+                                         checked_at: t + 2, version: "1.1.0", paused: false });
+    const hBeforeMarker = makeServiceHarness();
+    hBeforeMarker.root.pauseKnown = false;
+    hBeforeMarker.root.applyManifest(JSON.stringify({ version: "1.2.0" }));
+    hBeforeMarker.root.applySnapshot(futureFrame);
+    hBeforeMarker.pauseRead.onExited(0);
+    Date.now = () => (t + 2) * 1000;
+    hBeforeMarker.root.applySnapshot(futureFrame);
+    check("same future frame observed before marker never becomes fresh by waiting",
+      hBeforeMarker.root.pausedByUser && hBeforeMarker.versionRestart.spawns === 0);
+    Date.now = () => t * 1000;
+    const hAfterMarker = makeServiceHarness();
+    hAfterMarker.root.pauseKnown = false;
+    hAfterMarker.root.applyManifest(JSON.stringify({ version: "1.2.0" }));
+    hAfterMarker.pauseRead.onExited(0);
+    hAfterMarker.root.applySnapshot(futureFrame);
+    Date.now = () => (t + 2) * 1000;
+    hAfterMarker.root.applySnapshot(futureFrame);
+    check("same future frame observed after marker also cannot authorize restart",
+      hAfterMarker.root.pausedByUser && hAfterMarker.versionRestart.spawns === 0);
+    Date.now = () => (t + 3) * 1000;
+    hAfterMarker.root.applySnapshot(JSON.stringify({ state: "ok", mem_total: 8e9, free_percent: 40,
+                                                    checked_at: t + 3, version: "1.1.0", paused: false }));
+    check("a distinct newer heartbeat still clears marker after earlier future replay",
+      !hAfterMarker.root.pausedByUser && hAfterMarker.versionRestart.spawns === 1);
+  } finally { Date.now = replayDateNow; }
+
+  const hCtlRace = makeServiceHarness();
+  hCtlRace.root.resumeDaemon();
+  hCtlRace.root.applyManifest(JSON.stringify({ version: "1.2.0" }));
+  hCtlRace.root.applySnapshot(JSON.stringify({ state: "ok", mem_total: 8e9, free_percent: 45,
+                                              checked_at: Date.now() / 1000, version: "1.1.0" }));
+  check("version update cannot start a second systemctl operation during resume",
+    hCtlRace.versionRestart.spawns === 0 && hCtlRace.root.daemonCtlBusy);
+
+  const hVersionFirst = makeServiceHarness();
+  hVersionFirst.root.applyManifest(JSON.stringify({ version: "1.2.0" }));
+  hVersionFirst.root.applySnapshot(JSON.stringify({ state: "ok", mem_total: 8e9, free_percent: 45,
+                                                   checked_at: Date.now() / 1000, version: "1.1.0" }));
+  hVersionFirst.root.pauseDaemon();
+  check("pause during version restart queues instead of racing systemctl",
+    hVersionFirst.versionRestart.running && hVersionFirst.root.queuedCtl !== null
+    && hVersionFirst.daemonCtlProc.spawns === 0);
+  hVersionFirst.versionRestart.running = false; hVersionFirst.versionRestart.onExited(0);
+  check("version restart drains queued user pause before proceeding",
+    hVersionFirst.root.queuedCtl === null && hVersionFirst.root.ctlStep === "pause-cli"
+    && hVersionFirst.daemonCtlProc.spawns === 1);
+
+  const hMalformedVersion = makeServiceHarness();
+  hMalformedVersion.root.applyManifest(JSON.stringify({ version: { x: null } }));
+  check("malformed manifest cannot be coerced to a version", hMalformedVersion.root.diskVersion === "");
+  hMalformedVersion.root.applyManifest(JSON.stringify({ version: "1.2.0" }));
+  hMalformedVersion.root.applySnapshot(JSON.stringify({ state: "ok", mem_total: 8e9, free_percent: 45,
+                                                       checked_at: Date.now() / 1000, version: { x: null } }));
+  check("malformed snapshot version never restarts a daemon", hMalformedVersion.versionRestart.spawns === 0);
+
   const psSubSec = M.parsePauseState({ paused: true, paused_until: 1700000000.4,
                                        paused_remaining_s: 0, checked_at: 1700000000.1 });
   check("sub-second expiring snooze says 'Snoozed · resuming soon' instead of indefinite",
@@ -779,8 +1197,8 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
       last_relief_label: "firefox"
     }
   }, 1000);
-  check("sessionImpactRow keeps 'freed 1s ago' when liveNow lags last_relief_ts by 3s (G1)",
-    lagImpact && /411 MB \(firefox\) freed 1s ago/.test(lagImpact.text),
+  check("sessionImpactRow keeps 'reclaimed 1s ago' when liveNow lags last_relief_ts by 3s (G1)",
+    lagImpact && /411 MB reclaimed 1s ago/.test(lagImpact.text) && !/firefox/.test(lagImpact.text),
     lagImpact ? lagImpact.text : "null");
 }
 

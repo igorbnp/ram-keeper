@@ -30,6 +30,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -147,6 +148,41 @@ def _file_lock(lock_path: Path):
                 except OSError:
                     pass
 
+@contextlib.contextmanager
+def _strict_lock(path: Path, *, nonblocking: bool = False):
+    """Required kernel lock: never execute the protected work on failure."""
+    import fcntl
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "lock is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        yield
+    finally:
+        os.close(fd)
+
+
+def _reclaim_lock():
+    return _strict_lock(state_dir() / ".reclaim.lock", nonblocking=True)
+
+
+@contextlib.contextmanager
+def _pause_lock():
+    """Serialize explicit pause/resume with the daemon's expiry cleanup."""
+    import fcntl
+    path = state_dir() / ".pause.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "pause lock is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 # ---------------------------------------------------------------------------
 # Discovery: where this user's memory actually lives
 # ---------------------------------------------------------------------------
@@ -216,24 +252,26 @@ class Cgroup:
     inviolable: bool = False  # no panel button may take this protection off
     swapable: bool = True     # False when MemorySwapMax=0 (anon can never be reclaimed)
     pids: int = 0
+    scan_dev: int = 0          # identity of the directory sampled by scan()
+    scan_ino: int = 0
 
     @property
     def reclaim_file(self) -> Path:
         return self.path / "memory.reclaim"
 
 
-def _stat_field(stat_text: str, key: str) -> int:
+def _stat_field(stat_text: str, key: str, default: int = 0) -> int:
     for line in stat_text.splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[0] == key:
             try:
                 return int(parts[1])
             except ValueError:
-                return 0
-    return 0
+                return default
+    return default
 
 
-def cgroup_swap(path: Path) -> int:
+def cgroup_swap(path: Path, default: int = 0) -> int:
     """Bytes this cgroup has in swap.
 
     `memory.swap.current` is the supported interface and works on every kernel
@@ -246,7 +284,8 @@ def cgroup_swap(path: Path) -> int:
     value = _read_int(path / "memory.swap.current", -1)
     if value >= 0:
         return value
-    return _stat_field(_read(path / "memory.stat"), "swap")
+    value = _stat_field(_read(path / "memory.stat"), "swap", default)
+    return value if value >= 0 else default
 
 
 _TRAILING_ID = re.compile(r"-(?:\d+|[0-9a-f]{8}(?:[0-9a-f]{8}){0,3})$")
@@ -424,8 +463,9 @@ def scan(root: Path, protected: set[str], min_bytes: int,
         # scan() has no try/ — one cgroup exiting mid-walk would abort the whole
         # pass. Every traversal is therefore guarded, not just the first check.
         try:
-            if not cgroup_dir.is_dir():
+            if not cgroup_dir.is_dir() or cgroup_dir.is_symlink():
                 continue
+            identity = cgroup_dir.stat()
             if not (cgroup_dir / "memory.current").exists():
                 continue
 
@@ -476,10 +516,13 @@ def scan(root: Path, protected: set[str], min_bytes: int,
         else:
             kind = "service"
 
-        inviolable = is_inviolable(name)
-        is_protected = (names_match(name, protected)
-                        or names_match(name, never or set())
-                        or inviolable)
+        # A delegated subtree inherits its enclosing unit's protection.
+        lineage = cgroup_dir.relative_to(root).parts
+        inviolable = any(is_inviolable(part) for part in lineage)
+        is_protected = inviolable or any(
+            names_match(part, protected) or names_match(part, never or set())
+            for part in lineage
+        )
         found.append(Cgroup(
             path=cgroup_dir,
             name=name,
@@ -495,6 +538,8 @@ def scan(root: Path, protected: set[str], min_bytes: int,
             inviolable=inviolable,
             swapable=swapable,
             pids=pids,
+            scan_dev=identity.st_dev,
+            scan_ino=identity.st_ino,
         ))
     return found
 
@@ -524,7 +569,7 @@ def psi(resource: str = "memory") -> dict:
     A real zero and an unavailable file are different things: the former is a
     healthy reading, the latter means pressure cannot be inferred from PSI.
     """
-    out = {"available": False,
+    out = {"available": False, "full_available": False,
            "some_avg10": 0.0, "some_avg60": 0.0, "some_avg300": 0.0,
            "full_avg10": 0.0, "full_avg60": 0.0, "full_avg300": 0.0}
     try:
@@ -552,6 +597,7 @@ def psi(resource: str = "memory") -> dict:
                 out[key] = number
                 valid_keys.add(key)
     out["available"] = "some_avg60" in valid_keys
+    out["full_available"] = "full_avg10" in valid_keys
     return out
 
 
@@ -565,27 +611,35 @@ def zram_stats() -> dict:
     slow machine. Collapsing them hides the only distinction that matters.
     """
     devices = []
+    complete = False
     try:
         # /proc/swaps reports Size and Used in KiB. No swapon process.
         lines = Path("/proc/swaps").read_text().splitlines()
+        complete = bool(lines and lines[0].split() == ["Filename", "Type", "Size", "Used", "Priority"])
         for line in lines[1:]:
             parts = line.split()
-            if len(parts) < 4:
+            if not parts:
+                continue
+            if len(parts) != 5:
+                complete = False
                 continue
             name = parts[0]
             try:
                 size_val = int(parts[2]) * 1024
                 used_val = int(parts[3]) * 1024
-            except (ValueError, IndexError):
-                continue  # skip this line, not the whole loop
-            # Determine if this is a RAM-backed device by checking if it
-            # is a zram block device (e.g. /dev/zram0, /dev/zram1).
-            # Using path substring like "zram" in name.lower() is wrong:
-            # a swapfile at /swap/zram-backup.swap would be classified
-            # as RAM-backed.
-            dev_basename = name.rsplit("/", 1)[-1] if "/" in name else name
-            ram_backed = dev_basename.startswith("zram")
+                priority = int(parts[4])
+            except ValueError:
+                complete = False
+                continue
+            if not (0 <= used_val <= size_val):
+                complete = False
+                continue
+            # Only a canonical kernel zram block device can authorize the
+            # anonymous pass. A swap *file* called zram0 is still disk swap.
+            ram_backed = (parts[1] == "partition" and
+                          re.fullmatch(r"/dev/zram[0-9]+", name) is not None)
             devices.append({
+                "priority": priority,
                 "name": name,
                 "type": parts[1],
                 "size": size_val,
@@ -593,35 +647,57 @@ def zram_stats() -> dict:
                 "ram_backed": ram_backed,
             })
     except (OSError, ValueError, IndexError):
-        pass
-    return {"devices": devices,
+        complete = False
+    return {"complete": complete, "devices": devices,
             "used": sum(d["used"] for d in devices),
             "size": sum(d["size"] for d in devices),
             "disk_used": sum(d["used"] for d in devices if not d["ram_backed"]),
             "ram_used": sum(d["used"] for d in devices if d["ram_backed"])}
 
 
-def zram_has_room(zram: dict | None, margin: int = 64 * 1024 * 1024) -> bool:
-    """True when some RAM-backed swap device can still take anonymous pages.
+def zram_anon_budget(zram: dict | None, margin: int = 64 * 1024 * 1024) -> int:
+    """Snapshot headroom on zram that the kernel prefers to *every* disk.
 
-    Disk swap does not count. A full zram, or no zram at all, must not push
-    app memory onto the slow swapfile.
+    Equal swap priorities can be interleaved. A mixed configuration with
+    unreadable priorities cannot prove that zram has precedence. Keep a
+    per-device reserve; this is a conservative estimate, not a reservation
+    against concurrent kernel or application activity.
     """
-    if not isinstance(zram, dict):
-        return False
-    devices = zram.get("devices") or []
-    if not isinstance(devices, list):
-        return False
+    if not isinstance(zram, dict) or zram.get("complete") is False:
+        return 0  # An unreadable row may hide disk swap of equal/higher priority.
+    devices = zram.get("devices")
+    if not isinstance(devices, list) or any(not isinstance(d, dict) for d in devices):
+        return 0
+    disk_priorities = [d.get("priority") for d in devices if d.get("ram_backed") is not True]
+    if any(type(p) is not int for p in disk_priorities):
+        return 0
+    highest_disk = max(disk_priorities, default=None)
+    room = 0
     for dev in devices:
-        if not isinstance(dev, dict) or not dev.get("ram_backed"):
+        if dev.get("ram_backed") is not True:
             continue
-        try:
-            free = int(dev.get("size") or 0) - int(dev.get("used") or 0)
-        except (TypeError, ValueError):
+        priority = dev.get("priority")
+        if highest_disk is not None and (type(priority) is not int or priority <= highest_disk):
             continue
-        if free > margin:
-            return True
-    return False
+        size, used = dev.get("size"), dev.get("used")
+        if type(size) is int and type(used) is int and 0 <= used <= size:
+            room += max(0, size - used - margin)
+    return room
+
+
+def zram_has_room(zram: dict | None, margin: int = 64 * 1024 * 1024) -> bool:
+    return zram_anon_budget(zram, margin) > 0
+
+
+def _anon_budget_for(pressure: dict, swap: dict, full_abort: float) -> int:
+    """Use the same fail-closed PSI/zram eligibility for display and execution."""
+    full_valid = pressure.get("full_available", "full_avg10" in pressure)
+    full = pressure.get("full_avg10")
+    if (not full_valid or not isinstance(full, (int, float)) or isinstance(full, bool)
+            or not math.isfinite(full) or not 0 <= full < full_abort):
+        return 0
+    return zram_anon_budget(swap)
+
 
 
 # ---------------------------------------------------------------------------
@@ -652,6 +728,8 @@ DEFAULT_CONFIG = {
     "max_reclaim_per_pass": 2 * 1024 * 1024 * 1024,
     # Prefer dropping page cache; only swap anon out when cache is exhausted.
     "cache_first": True,
+    # Observation plans bounded requests but never writes to memory.reclaim.
+    "observe_only": False,
     # Largest share of a single cgroup's memory one pass may reclaim, in percent.
     # See Steward.max_victim_slice(): asking one process for everything it holds
     # is what got an app OOM-killed during sustained-load testing.
@@ -844,6 +922,74 @@ def _coerce_strlist(key: str, value, fallback):
     return list(fallback)
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate configuration key")
+        result[key] = value
+    return result
+
+
+def _observe_setting(raw: bytes | None, err: str | None) -> bool | None:
+    """Absent legacy setting -> None; invalid/unreadable present config -> observe."""
+    if err == "missing" and not config_path().is_symlink():
+        return None
+    if err is not None or raw is None:
+        return True
+    try:
+        obj = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_object)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return True
+    if not isinstance(obj, dict):
+        return True
+    if "observe_only" not in obj:
+        return None
+    value = obj["observe_only"]
+    return value if type(value) is bool else True
+
+
+def _mode_latch_path() -> Path:
+    return state_dir() / "observe-only"
+
+
+def _observation_latched() -> bool:
+    # Only proven absence clears this veto. No content is trusted or required.
+    try:
+        _mode_latch_path().lstat()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def live_observe_setting() -> bool | None:
+    if _observation_latched():
+        return True
+    return _observe_setting(*_read_regular_bytes(config_path(), max_bytes=1024 * 1024))
+
+
+
+def _peek_paused() -> bool:
+    """Plan without cleaning up an expired pause or creating locks/state."""
+    raw, err = _read_regular_bytes(state_dir() / "pause.json", max_bytes=64 * 1024)
+    if err == "missing":
+        return False
+    if raw is None or err is not None:
+        return True
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return False
+        until = data.get("paused_until")
+        return until is None or (isinstance(until, (int, float)) and not isinstance(until, bool)
+                                 and math.isfinite(until) and time.time() < until)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+
+
+
 def load_config() -> dict:
     """Defaults, overlaid with the user's file, every value validated.
 
@@ -864,6 +1010,8 @@ def load_config() -> dict:
     # json.loads raises RecursionError (a RuntimeError), which `except
     # ValueError` does not catch.
     raw, read_err = _read_regular_bytes(config_path(), max_bytes=1024 * 1024)
+    mode_setting = _observe_setting(raw, read_err)
+    cfg["observe_only"] = _observation_latched() or mode_setting is True
     if read_err == "non-regular":
         _CONFIG_WARNINGS.append("config.json is not a regular file; using defaults")
     elif read_err == "oversized":
@@ -904,6 +1052,10 @@ def load_config() -> dict:
                             if item not in merged:
                                 merged.append(item)
                         cfg[key] = merged
+                elif key == "observe_only":
+                    # Already evaluated strictly, including duplicate keys.
+                    if type(value) is not bool:
+                        _CONFIG_WARNINGS.append("observe_only must be true/false; refusing live reclaim")
                 elif key == "cache_first":
                     if isinstance(value, bool):
                         cfg[key] = value
@@ -1176,8 +1328,7 @@ class SessionStats:
         self.bytes_freed += max(0, freed)
         self.last_relief_ts = time.time()
         self.last_relief_bytes = max(0, freed)
-        if label:
-            self.last_relief_label = label
+        self.last_relief_label = label
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -1317,6 +1468,12 @@ class Steward:
             pass
 
     # -- assessment ------------------------------------------------------
+    def observe_only(self) -> bool:
+        mode = live_observe_setting()
+        if mode is None:
+            return self.config.get("observe_only", False) is not False
+        return mode
+
     def snapshot(self) -> dict:
         info = meminfo()
         # A partial /proc/meminfo read is not "zero free memory" — it is "we do
@@ -1385,8 +1542,11 @@ class Steward:
         # nothing the pass can ask. Name those apps so the panel does not
         # say that nothing is needed.
         reachable_floor = 64 * 1024 * 1024
-        # Check if zram has room for anon reclaim
-        _zram_ok = zram_has_room(swap)
+        # If the full-PSI signal is absent, do not offer anonymous reclaim
+        # as an available action. A real zero is valid, missing is not zero.
+        anon_reclaim_budget = (_anon_budget_for(
+            pressure, swap, self.config["psi_full_abort_percent"]) if readings_valid else 0)
+        _zram_ok = anon_reclaim_budget > 0
         reachable = [
             g for g in groups
             if not g.protected and (
@@ -1450,6 +1610,7 @@ class Steward:
 
         return {
             "state": state,
+            "observe_only": self.observe_only(),
             "memory_reading_valid": readings_valid,
             "memory_breakdown_valid": breakdown_valid,
             "free_percent": round(free_percent, 1) if free_percent is not None else None,
@@ -1459,6 +1620,7 @@ class Steward:
             "anon_and_kernel": anon_and_kernel,
             "cached": cached,
             "zram": swap,
+            "anon_reclaim_budget_bytes": anon_reclaim_budget,
             "psi": pressure,
             "forecast": self.last_forecast.as_dict() if readings_valid else None,
             "groups": [
@@ -1486,6 +1648,59 @@ class Steward:
 
     # -- reclamation -----------------------------------------------------
     def reclaim_from(self, group: Cgroup, amount: int, cache_only: bool = False) -> Action:
+        """Revalidate a scanned cgroup immediately before issuing a request.
+
+        Keep the directory open so deletion/recreation cannot redirect either
+        the request or its accounting to another directory with the same name.
+        The kernel may still change memory or hierarchy concurrently.
+        """
+        if not getattr(group, "scan_ino", 0):  # internal callers with synthetic cgroup fixtures
+            return self._reclaim_at(group, group.path, amount, cache_only)
+        refused = Action(group.label, amount, 0, 0, "target-changed")
+        lineage = group.path.parts
+        protected = set(self.config["protected"]) | set(self.config["never_reclaim"])
+        if group.protected or any(is_inviolable(part) or names_match(part, protected)
+                                  for part in lineage):
+            return refused
+        try:
+            fd = os.open(group.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            return refused
+        try:
+            try:
+                actual = os.fstat(fd)
+                if (actual.st_dev, actual.st_ino) != (group.scan_dev, group.scan_ino):
+                    return refused
+                anchor = Path(f"/proc/self/fd/{fd}")
+                if any(child.is_dir() and (child / "memory.current").exists()
+                       for child in anchor.iterdir()):
+                    return refused
+                current = _read_int(anchor / "memory.current", -1)
+                if current <= self.config["min_target_bytes"] or amount > self.max_victim_slice(current):
+                    return refused
+                if not cache_only:
+                    if _read(anchor / "memory.swap.max") in ("0", ""):
+                        return refused
+                    # Cache operations, allocations, and other kernel activity
+                    # may invalidate the initial pass estimate. Re-check the
+                    # current signals before each anonymous request.
+                    if amount > _anon_budget_for(
+                            psi("memory"), zram_stats(), self.config["psi_full_abort_percent"]):
+                        return refused
+            except OSError:
+                return refused
+            # The panel or another CLI may have protected this unit after
+            # the pass sampled its configuration. Keep both old and new
+            # protections; a later pass can use any removal deliberately.
+            latest = load_config()
+            new_protected = set(latest["protected"]) | set(latest["never_reclaim"])
+            if any(names_match(part, new_protected) for part in lineage):
+                return refused
+            return self._reclaim_at(group, anchor, amount, cache_only)
+        finally:
+            os.close(fd)
+
+    def _reclaim_at(self, group: Cgroup, path: Path, amount: int, cache_only: bool) -> Action:
         """Ask one cgroup to give back `amount`. Cache comes off first.
 
         Accounting rule: every number reported here must be something the
@@ -1497,46 +1712,48 @@ class Steward:
         log records an event that never happened, and the pass stops early
         believing its budget was spent.
         """
-        before = _read_int(group.path / "memory.current", -1)
-        before_swap = cgroup_swap(group.path)
-        outcome = "unknown"
-        # A cache pass must not swap anonymous pages. `swappiness=0` asks the
-        # kernel for that. Older kernels reject the token with EINVAL; then
-        # the plain byte count is the only write they accept.
-        payloads = [f"{int(amount)} swappiness=0", str(int(amount))] if cache_only else [str(int(amount))]
-        for index, payload in enumerate(payloads):
-            try:
-                with open(group.reclaim_file, "w", encoding="utf-8") as handle:
-                    handle.write(payload)
-                outcome = "ok"
-                break
-            except FileNotFoundError:
-                outcome = "gone"
-                break
-            except PermissionError:
-                outcome = "denied"
-                break
-            except OSError as e:
-                if cache_only and index == 0 and e.errno == errno.EINVAL:
-                    continue
-                # EAGAIN means "could not free that much right now" — the kernel
-                # still reclaimed everything it could. Not a failure.
-                outcome = "eagain" if e.errno == 11 else f"error:{e.errno}"
-                break
+        if self.observe_only():
+            return Action(group.label, amount, 0, 0, "observation-blocked")
+        before = _read_int(path / "memory.current", -1)
+        before_swap = cgroup_swap(path, default=-1)
+        # Do not silently downgrade the explicit cache request to the
+        # kernel's default reclaim policy (which can swap anonymous pages).
+        payload = f"{int(amount)} swappiness=0" if cache_only else str(int(amount))
+        if self.observe_only():
+            return Action(group.label, amount, 0, 0, "observation-blocked")
+        try:
+            with open(path / "memory.reclaim", "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            outcome = "ok"
+        except FileNotFoundError:
+            return Action(group.label, amount, 0, 0, "gone")
+        except PermissionError:
+            return Action(group.label, amount, 0, 0, "denied")
+        except OSError as e:
+            if cache_only and e.errno == errno.EINVAL:
+                # Rejected before reclaim: do not attribute concurrent changes
+                # in this cgroup to a request the kernel did not accept.
+                return Action(label=group.label, requested=amount, freed=0,
+                              swapped_out=0, outcome="cache-only-unsupported")
+            # Only EAGAIN documents partially completed reclaim. Unknown
+            # errors still cost a request, but never earn a claim of freed RAM.
+            if e.errno != errno.EAGAIN:
+                return Action(group.label, amount, 0, 0, f"error:{e.errno}")
+            outcome = "eagain"
 
         self._settle()
-        after = _read_int(group.path / "memory.current", -1)
-        after_swap = cgroup_swap(group.path)
+        after = _read_int(path / "memory.current", -1)
+        after_swap = cgroup_swap(path, default=-1)
 
-        if before < 0 or after < 0:
+        if before < 0 or after < 0 or before_swap < 0 or after_swap < 0:
             # The cgroup (or its accounting file) is not there any more. A real
             # 0 is a legitimate reading; an unreadable file is not.
             freed = 0
             swapped = 0
-            # If we got EAGAIN and then the cgroup vanished during _settle(),
-            # the honest outcome is "gone", not "eagain".
+            # We already submitted a request. Unlike ENOENT before a write,
+            # losing an accounting sample must not refund the request budget.
             if outcome in ("ok", "eagain"):
-                outcome = "gone"
+                outcome = "accounting-unavailable-after-write"
         else:
             freed = max(0, before - after)
             swapped = max(0, after_swap - before_swap)
@@ -1553,7 +1770,9 @@ class Steward:
         # NOTHING — "acted: false" in the panel, no log entry, no counter. The
         # whole anon pass looked like a no-op. Verified on a real 600MB cgroup:
         # 150MB reclaimed into zram, reported 0MB.
-        ratio = max(1.0, self.zram_ratio())
+        ratio = self.zram_ratio()
+        if not math.isfinite(ratio) or ratio <= 0:
+            ratio = 1.0
         effective = max(0, freed - int(swapped / ratio))
         action = Action(label=group.label, requested=amount,
                         freed=effective,
@@ -1578,37 +1797,27 @@ class Steward:
 
     @staticmethod
     def zram_ratio() -> float:
-        """Bytes of uncompressed data per byte of compressed zram storage.
+        """Least favorable observed zram ratio, not the exact ratio of a pass.
 
-        Read live from mm_stat so the number is measured, not assumed. Falls
-        back to a conservative 3.0 (a typical zstd ratio) when zram is absent,
-        which keeps the reported figure honest rather than optimistic.
-
-        Uses mem_used_total (fields[2]) rather than compr_data_size (fields[1]):
-        mem_used_total includes allocator overhead and is the actual RAM cost,
-        which is what the budget arithmetic needs.
-
-        Scans all zram devices, not just zram0.
+        mem_used_total includes allocator overhead. If the data is missing or
+        unreadable, count no estimated compression savings rather than invent a
+        typical 3:1 ratio. This remains an estimate of net RAM, because the
+        kernel does not attribute device compression to each cgroup request.
         """
-        best_ratio = 0.0
+        ratios: list[float] = []
         try:
             for entry in Path("/sys/block").iterdir():
-                if not entry.name.startswith("zram"):
+                if not re.fullmatch(r"zram[0-9]+", entry.name):
                     continue
-                mm_stat = entry / "mm_stat"
-                try:
-                    fields = mm_stat.read_text().split()
-                    orig = int(fields[0])
-                    mem_used = int(fields[2])  # mem_used_total, not compr_data_size
-                    if orig > 0 and mem_used > 0:
-                        ratio = orig / mem_used
-                        if ratio > best_ratio:
-                            best_ratio = ratio
-                except (OSError, IndexError, ValueError):
-                    continue
-        except OSError:
-            pass
-        return best_ratio if best_ratio > 0 else 3.0
+                fields = (entry / "mm_stat").read_text().split()
+                orig, mem_used = int(fields[0]), int(fields[2])
+                if orig > 0 and mem_used > 0:
+                    ratios.append(orig / mem_used)
+                elif orig != 0 or mem_used != 0:
+                    return 1.0
+        except (OSError, IndexError, ValueError):
+            return 1.0
+        return min(ratios) if ratios else 1.0
 
     def max_victim_slice(self, victim_bytes: int | None = None) -> int:
         """Return the configured fraction of one victim's current memory.
@@ -1629,8 +1838,65 @@ class Steward:
             return 0
         return int(fraction * size // 100)
 
+    def _plan(self, snap: dict, force: bool, cache_only: bool, mode: str) -> dict:
+        """Same selection/budget flow, without fake actions or accounting."""
+        targets: list[dict] = []
+        result = self._relieve_locked(snap, force, cache_only, preview=targets)
+        reason = str(result.get("reason") or "")
+        requested = result.get("requested", 0)
+        planned = sum(t["requested_bytes"] for t in targets)
+        return {
+            "mode": mode,
+            "reason": reason,
+            "requested_bytes": requested,
+            "planned_bytes": planned,
+            "targets": targets[:32],
+            "target_count": len(targets),
+            "blocked_reason": str(result.get("skipped_anon") or
+                                  (reason if not planned else "")),
+            "checked_at": snap.get("checked_at", time.time()),
+        }
+
+    def plan(self, snapshot: dict | None = None, force: bool = False,
+             cache_only: bool = False) -> dict:
+        """Read-only preview; even an active configuration cannot reclaim here."""
+        snap = snapshot or self.snapshot()
+        decision = self._plan(snap, force, cache_only, "observe")
+        return {"observe_only": self.observe_only(), "mode": "observe",
+                "decision": decision, "acted": False, "freed": 0,
+                "swapped_out": 0, "actions": [], "reason": decision["reason"]}
+
     def relieve(self, snapshot: dict | None = None, force: bool = False,
                 cache_only: bool = False) -> dict:
+        """Serialize real passes and mode changes; observation is stronger than force."""
+        acquired = False
+        try:
+            with _reclaim_lock():
+                acquired = True
+                snap = snapshot or self.snapshot()
+                observing = self.observe_only()
+                decision = self._plan(snap, force, cache_only, "observe" if observing else "active")
+                if observing:
+                    return {"mode": "observe", "observe_only": True, "decision": decision,
+                            "acted": False, "freed": 0, "swapped_out": 0, "actions": [],
+                            "reason": decision["reason"], "requested": decision["requested_bytes"]}
+                result = self._relieve_locked(snap, force, cache_only)
+                result.update(mode="active", observe_only=False, decision=decision)
+                return result
+        except (OSError, ImportError):
+            if acquired:
+                raise  # a post-acquisition error is not a lock refusal
+            observing = self.observe_only()
+            why = "reclaim busy or lock unavailable"
+            decision = {"mode": "observe" if observing else "active", "reason": why,
+                        "requested_bytes": 0, "planned_bytes": 0, "targets": [],
+                        "target_count": 0, "blocked_reason": why, "checked_at": time.time()}
+            return {"acted": False, "reason": why, "actions": [], "freed": 0,
+                    "swapped_out": 0, "decision": decision, "observe_only": observing,
+                    "mode": decision["mode"]}
+
+    def _relieve_locked(self, snapshot: dict | None = None, force: bool = False,
+                        cache_only: bool = False, *, preview: list[dict] | None = None) -> dict:
         """One reclamation pass. Returns what it did, for the panel.
 
         `cache_only` is the "Drop cache" button: page cache and nothing else.
@@ -1640,6 +1906,18 @@ class Steward:
         real slowdown, under a button labelled "Drop cache".
         """
         snap = snapshot or self.snapshot()
+
+        def auto_paused() -> bool:
+            if force:
+                return False  # deliberately requested manual action
+            if preview is not None:
+                return _peek_paused()
+            self._check_pause()
+            return self._paused
+
+        if auto_paused():
+            return {"acted": False, "reason": "paused", "actions": []}
+        paused_during_pass = False
         state = snap["state"]
         free_percent = snap["free_percent"]
         target_free = self.config["target_free_percent"]
@@ -1727,16 +2005,31 @@ class Steward:
         # memory this pass can never touch — measured 1241 MB claimed against
         # 1062 MB genuinely reachable, 180 MB of it fiction from a single
         # service that is itself protected.
-        _never = set(self.config["never_reclaim"])
+        protected_names = set(self.config["never_reclaim"]) | set(self.config["protected"])
+        if preview is not None:
+            latest = load_config()
+            protected_names |= set(latest["never_reclaim"]) | set(latest["protected"])
+
+        def protected_at(name, path):
+            return any(is_inviolable(part) or names_match(part, protected_names)
+                       for part in (name, *Path(path).parts))
+
         _floor = int(self.config["min_target_bytes"])
-        _zram_ok_for_avail = zram_has_room(snap.get("zram"))
+        anon_room = zram_anon_budget(snap.get("zram"))
+        # Runtime snapshots carry the same eligibility limit shown in the UI.
+        # Older test inputs do not have the field; their policy fixtures can
+        # still exercise particular reclaim branches.
+        published_budget = snap.get("anon_reclaim_budget_bytes", anon_room)
+        if type(published_budget) is int:
+            anon_room = min(anon_room, max(0, published_budget))
+        else:
+            anon_room = 0
         available = sum(
             (g.get("reclaimable") or 0)
-            + ((g.get("anon") or 0) if (not cache_only and g.get("swapable", True) and _zram_ok_for_avail) else 0)
+            + ((g.get("anon") or 0) if (not cache_only and g.get("swapable", True) and anon_room > 0) else 0)
             for g in snap_groups
             if not g.get("protected")
-            and not names_match(g.get("name") or "", _never)
-            and not is_inviolable(g.get("name") or "")
+            and not protected_at(g.get("name") or "", g.get("path") or "")
             and (g.get("current") or 0) > _floor)
         # No floor when there is nothing reachable: a phantom budget reads as
         # work the pass could do, on a pass that can do nothing.
@@ -1771,7 +2064,6 @@ class Steward:
         groups = [Cgroup(**{k: (Path(v) if k == "path" else v)
                            for k, v in g.items() if k in _cgroup_fields})
                   for g in snap["groups"]]
-        never = set(self.config["never_reclaim"])
         # Final barrier, independent of the `protected` flag above. Every
         # reclaim path goes through this list, so the compositor cannot be
         # reached even if a future edit, a config change, or a bug in scan()
@@ -1780,8 +2072,7 @@ class Steward:
         # memory pressure that makes that an acceptable trade.
         candidates = [g for g in groups
                       if not g.protected
-                      and not is_inviolable(g.name)
-                      and not names_match(g.name, never)
+                      and not protected_at(g.name, g.path)
                       and g.current > self.config["min_target_bytes"]]
 
         # Pass 1: page cache, cheapest and invisible to the user.
@@ -1794,21 +2085,23 @@ class Steward:
                 ask = min(budget, group.reclaimable, remaining_slice(group))
                 if ask < 16 * 1024 * 1024:
                     continue
-                action = self.reclaim_from(group, ask, cache_only=True)
-                actions.append(action)
-                # A cgroup that vanished, or one we may not write, did not take
-                # any of the budget. Charging it anyway ends the pass on a miss.
-                # On EAGAIN/error with 0 freed, deduct only what was actually
-                # freed — not the full ask — to avoid starving Pass 2.
-                if action.outcome in ("gone", "denied"):
-                    pass  # do not charge the budget
-                elif action.outcome in ("ok",):
+                if auto_paused():
+                    paused_during_pass = True
+                    break
+                if preview is not None:
+                    preview.append({"label": group.label, "kind": "cache", "requested_bytes": ask})
                     budget -= ask
                     asked_bytes[group.name] = asked_bytes.get(group.name, 0) + ask
-                else:
-                    # EAGAIN / error: charge only what was freed
-                    budget -= max(action.cgroup_freed, 0)
-                    asked_bytes[group.name] = asked_bytes.get(group.name, 0) + max(action.cgroup_freed, 0)
+                    continue
+                action = self.reclaim_from(group, ask, cache_only=True)
+                actions.append(action)
+                # ENOENT, permission denial, and an explicitly rejected
+                # cache-only mode did not submit reclaim work. EAGAIN can
+                # mean partially completed work. Charge requests, not the
+                # observed drop (which concurrent allocations can mask).
+                if action.outcome not in ("gone", "denied", "cache-only-unsupported", "target-changed", "observation-blocked"):
+                    budget -= ask
+                    asked_bytes[group.name] = asked_bytes.get(group.name, 0) + ask
 
         # Pass 2: anonymous memory to zram. Target the single biggest holder
         # rather than spreading thin slices across everything: one process
@@ -1816,6 +2109,8 @@ class Steward:
         # faulting a little back in, and it keeps the reclaimed pages
         # together in zram where the compressor works on a contiguous run.
         skipped_anon = ""
+        if paused_during_pass:
+            cache_only = True  # do not start the second phase
         # F1: Swap-Thrash Guard — abort anon reclaim when PSI full is high
         psi_data = snap.get("psi") or {}
         psi_full_abort = float(self.config.get("psi_full_abort_percent", 10.0))
@@ -1824,11 +2119,11 @@ class Steward:
                 and psi_data.get("full_avg10", 0.0) >= psi_full_abort):
             skipped_anon = "psi-full-thrash"
             cache_only = True
-        elif budget > 0 and not cache_only and not zram_has_room(snap.get("zram")):
+        elif budget > 0 and not cache_only and not anon_room:
             # Disk swap is not a fallback. Cache was the action that was
             # allowed; anonymous pages stay where they are, and the pass says so.
             skipped_anon = "no-zram-room"
-        elif budget > 0 and not cache_only and zram_has_room(snap.get("zram")):
+        elif budget > 0 and not cache_only and anon_room:
             for group in sorted(candidates, key=lambda g: g.anon, reverse=True):
                 if budget <= 0:
                     break
@@ -1838,24 +2133,32 @@ class Steward:
                 # guaranteed EAGAIN that wastes the pass's budget.
                 if not group.swapable:
                     continue
-                ask = min(budget, group.anon, remaining_slice(group))
+                ask = min(budget, anon_room, group.anon, remaining_slice(group))
                 if ask < 16 * 1024 * 1024:
                     continue
                 if not force:
                     ready_at = self._anon_ready_at.get(group.name, 0.0)
                     if self._clock() < ready_at:
                         continue
-                action = self.reclaim_from(group, ask)
-                actions.append(action)
-                if action.outcome in ("gone", "denied"):
-                    continue
-                if action.outcome == "ok":
+                if auto_paused():
+                    paused_during_pass = True
+                    break
+                if preview is not None:
+                    preview.append({"label": group.label, "kind": "anon", "requested_bytes": ask})
+                    anon_room -= ask
                     budget -= ask
                     asked_bytes[group.name] = asked_bytes.get(group.name, 0) + ask
-                else:
-                    # EAGAIN / error: charge only what was freed
-                    budget -= max(action.cgroup_freed, 0)
-                    asked_bytes[group.name] = asked_bytes.get(group.name, 0) + max(action.cgroup_freed, 0)
+                    continue
+                action = self.reclaim_from(group, ask)
+                actions.append(action)
+                if action.outcome in ("gone", "denied", "target-changed", "observation-blocked"):
+                    continue
+                # Charge the full request against the observed swap headroom.
+                # A partial reclaim can move pages even when memory.current
+                # barely changes because the victim is allocating concurrently.
+                anon_room -= ask
+                budget -= ask
+                asked_bytes[group.name] = asked_bytes.get(group.name, 0) + ask
                 try:
                     pause = float(self.config.get("anon_reclaim_cooldown", 90.0))
                 except (TypeError, ValueError):
@@ -1886,6 +2189,15 @@ class Steward:
         # non-swapable cgroups for anon, which always fails with EAGAIN and wastes
         # the pass's budget. The test expects non-swapable victims to NOT be reached.
 
+        if preview is not None:
+            reason = f"state={state}, free={free_percent}%, target={target_free}%"
+            if paused_during_pass:
+                reason = "paused during planning"
+            elif not preview:
+                reason = "no eligible requests" if needed else "no reachable pages"
+            return {"requested": needed, "reason": reason, "skipped_anon": skipped_anon,
+                    "acted": False, "actions": []}
+
         # Prune expired entries from _anon_ready_at and _swap_history to prevent
         # unbounded growth over long uptimes and stale strike penalties.
         now_mono = self._clock()
@@ -1901,13 +2213,17 @@ class Steward:
         self.actions_today += len(real)
         self.bytes_reclaimed_today += total_freed
         if real:
-            self._record_session_stats(total_freed, label=real[0].label if real else "")
+            self._record_session_stats(total_freed, label=real[0].label if len(real) == 1 else "")
         reason = f"state={state}, free={free_percent}%, target={target_free}%"
+        if cache_only and actions and all(a.outcome == "cache-only-unsupported" for a in actions):
+            reason = "Kernel rejected cache-only reclaim; no unrestricted retry was made"
         if skipped_anon:
             if skipped_anon == "psi-full-thrash":
                 reason = "PSI full indicates system thrashing; anonymous reclaim aborted to avoid worsening pressure"
             else:
-                reason = "No ram-backed swap with room, so app memory was not moved to disk swap"
+                reason = "No verified higher-priority zram headroom; skipped anonymous reclaim"
+        if paused_during_pass:
+            reason = "paused during pass; no further reclaim requested"
         summary = {
             "acted": bool(real),
             "reason": reason,
@@ -2016,12 +2332,9 @@ class Steward:
                 if base is None:
                     base = SessionStats(started_at=self.session_stats.started_at)
                 actions = result.get("actions") or []
-                first_lbl = ""
-                for a in actions:
-                    if isinstance(a, dict) and (a.get("freed") or 0) > 0:
-                        first_lbl = str(a.get("label") or "")
-                        break
-                base.record(int(result.get("freed") or 0), label=first_lbl)
+                credited = [a for a in actions if isinstance(a, dict) and (a.get("freed") or 0) > 0]
+                label = str(credited[0].get("label") or "") if len(credited) == 1 else ""
+                base.record(int(result.get("freed") or 0), label=label)
                 self._write_session_stats_unlocked(path, base)
                 self.session_stats = base
                 return base.as_dict()
@@ -2059,23 +2372,70 @@ class Steward:
                 saved_samples = list(self.tracker.samples)
                 snap = self.snapshot()
                 self.tracker.samples = saved_samples
+        observing = relief.get("observe_only", snap.get("observe_only", self.observe_only()))
+        snap["observe_only"] = observing
+        decision = relief.get("decision")
+        if decision is None:
+            decision = self._plan(snap, False, False, "observe" if observing else "active")
+        snap["decision"] = decision
+        if observing:
+            relief.update(acted=False, freed=0)
+        # A pause can be requested during sampling or between requests.
+        # Reflect the observation made by the pass before publishing.
+        if self._paused:
+            snap["paused"] = True
+            snap["paused_until"] = self._paused_until
+            snap["paused_remaining_s"] = (max(0, int(self._paused_until - time.time()))
+                                           if self._paused_until is not None else None)
         snap["relief"] = {
             "acted": bool(relief.get("acted")),
             "reason": str(relief.get("reason") or ""),
             "skipped_anon": str(relief.get("skipped_anon") or ""),
         }
+        if type(relief.get("freed")) is int:
+            snap["relief"]["freed"] = relief["freed"]
         self.publish(snap)
         return snap
 
     def _check_pause(self) -> None:
-        """Read pause.json from state_dir and update self._paused state."""
+        """Observe or expire a pause without racing a later user request."""
         pause_path = state_dir() / "pause.json"
-        marker_path = state_dir() / "paused-by-user"
-        raw, err = _read_regular_bytes(pause_path, max_bytes=64 * 1024)
-        if raw is None or err is not None:
+        # A read-only check with no pause need not create a state directory.
+        if not pause_path.exists():
             self._paused = False
             self._paused_until = None
             self._seen_pause_mtime = None
+            return
+        try:
+            with _pause_lock():
+                self._check_pause_locked()
+        except OSError:
+            # We could not safely adjudicate a present pause. Fail closed.
+            self._paused = True
+            self._paused_until = None
+            try:
+                self._seen_pause_mtime = pause_path.stat().st_mtime
+            except OSError:
+                self._seen_pause_mtime = None
+
+    def _check_pause_locked(self) -> None:
+        pause_path = state_dir() / "pause.json"
+        marker_path = state_dir() / "paused-by-user"
+        raw, err = _read_regular_bytes(pause_path, max_bytes=64 * 1024)
+        if err == "missing":
+            self._paused = False
+            self._paused_until = None
+            self._seen_pause_mtime = None
+            return
+        if raw is None or err is not None:
+            # Pause file could not be proven absent or read safely; fail closed
+            # to match _peek_paused() and block automatic reclaim.
+            self._paused = True
+            self._paused_until = None
+            try:
+                self._seen_pause_mtime = pause_path.stat().st_mtime
+            except OSError:
+                self._seen_pause_mtime = None
             return
         try:
             st_mtime = pause_path.stat().st_mtime
@@ -2294,9 +2654,12 @@ def _sync_state_after_ctl() -> None:
         if existing is not None:
             if fresh.get("memory_reading_valid") and fresh.get("groups"):
                 out = dict(fresh)
-                for key in ("forecast", "relief", "checked_at"):
+                for key in ("forecast", "relief", "checked_at", "observe_only", "decision"):
                     if existing.get(key) is not None:
                         out[key] = existing[key]
+                for key in ("observe_only", "decision"):
+                    if key not in existing:
+                        out.pop(key, None)
                 if not loaded_from_store and existing.get("session_stats") is not None:
                     valid_existing_ss = SessionStats.from_dict(existing.get("session_stats"))
                     if valid_existing_ss is not None:
@@ -2318,10 +2681,11 @@ def _sync_state_after_ctl() -> None:
                             continue
                         g_copy = dict(g)
                         gname = str(g_copy.get("name") or "")
-                        inv = is_inviolable(gname)
-                        is_prot = (names_match(gname, prot_set)
-                                   or names_match(gname, never_set)
-                                   or inv)
+                        raw_path = g_copy.get("path")
+                        lineage = (gname, *(Path(raw_path).parts if isinstance(raw_path, str) else ()))
+                        inv = any(is_inviolable(part) for part in lineage)
+                        is_prot = inv or any(names_match(part, prot_set) or names_match(part, never_set)
+                                             for part in lineage)
                         g_copy["inviolable"] = inv
                         g_copy["protected"] = is_prot
                         if not is_prot:
@@ -2346,6 +2710,106 @@ def _sync_state_after_ctl() -> None:
         pass
 
 
+def _fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _ensure_observation_latch() -> None:
+    """Make observation the safe fallback before starting a mode transaction."""
+    path = _mode_latch_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        # Existing regular latch is sufficient. Refuse odd files, without
+        # deleting or following symlinks; their presence still vetoes reclaim.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "observation latch is not a regular file")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_directory(path.parent)
+
+
+def _clear_observation_latch() -> None:
+    """Commit verified OFF. If durability is uncertain, restore the veto."""
+    path = _mode_latch_path()
+    try:
+        path.unlink()
+        _fsync_directory(path.parent)
+    except OSError:
+        # In particular, unlink may succeed and then directory fsync fail.
+        # Restore the latch immediately. A total filesystem failure can still
+        # prevent restoration: report failure, never claim an OFF receipt.
+        try:
+            _ensure_observation_latch()
+        except OSError:
+            pass
+        raise
+
+
+def set_observe_only(enabled: bool) -> dict:
+    """Persist the mode atomically; share the pass lock so ACK is quiescent.
+
+    An existing legacy daemon cannot honor this new flag. This confirms the
+    configuration, not that another installed executable has restarted.
+    """
+    if type(enabled) is not bool:
+        raise ValueError("observe_only must be boolean")
+    with _reclaim_lock():
+        path = config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _strict_lock(path.parent / f".{path.name}.lock"):
+            if path.is_symlink() and not path.exists():
+                raise ValueError("config.json is a broken symlink")
+            target = path.resolve() if path.is_symlink() else path
+            raw, err = _read_regular_bytes(target, max_bytes=1024 * 1024)
+            if err == "missing":
+                current = {}
+            elif raw is None or err is not None:
+                raise ValueError(f"cannot safely modify config.json ({err})")
+            else:
+                try:
+                    current = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_object)
+                except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+                    raise ValueError("invalid config.json; repair it before changing mode") from exc
+                if not isinstance(current, dict):
+                    raise ValueError("config.json root must be a JSON object")
+            current["observe_only"] = enabled
+            encoded = (json.dumps(current, indent=2, allow_nan=False) + "\n").encode("utf-8")
+            # Keep the durable veto across a missing/replaced configuration
+            # and any failed ON/OFF write. Only completed OFF removes it.
+            _ensure_observation_latch()
+            fd, name = tempfile.mkstemp(prefix=f".{target.name}.mode.", dir=target.parent)
+            tmp = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                _atomic_replace(tmp, target)
+                _fsync_directory(target.parent)
+                persisted = _observe_setting(*_read_regular_bytes(config_path(), max_bytes=1024 * 1024))
+                if persisted is not enabled:
+                    raise OSError(errno.EIO, "mode config could not be verified after write")
+                if not enabled:
+                    _clear_observation_latch()
+                if live_observe_setting() is not enabled:
+                    raise OSError(errno.EIO, "mode could not be verified after write")
+            finally:
+                try:
+                    tmp.unlink()
+                except FileNotFoundError:
+                    pass
+    return {"observe_only": enabled}
+
+
 def add_never_reclaim(name: str) -> list[str]:
     """Add one cgroup name to `never_reclaim`, safely.
 
@@ -2366,7 +2830,7 @@ def add_never_reclaim(name: str) -> list[str]:
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.parent / f".{path.name}.lock"
-    with _file_lock(lock_path):
+    with _strict_lock(lock_path):
         if path.is_symlink() and not path.exists():
             raise ValueError(
                 "config.json is a broken symlink; fix it before changing protection"
@@ -2382,7 +2846,7 @@ def add_never_reclaim(name: str) -> list[str]:
             raise ValueError(f"cannot safely modify config.json ({err})")
         else:
             try:
-                loaded = json.loads(raw.decode("utf-8-sig"))
+                loaded = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_object)
             except (ValueError, UnicodeDecodeError, RecursionError) as exc:
                 raise ValueError(
                     f"config.json is invalid ({exc}); fix it before changing protection"
@@ -2445,7 +2909,7 @@ def remove_protection(name: str) -> list[str]:
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.parent / f".{path.name}.lock"
-    with _file_lock(lock_path):
+    with _strict_lock(lock_path):
         if path.is_symlink() and not path.exists():
             raise ValueError(
                 "config.json is a broken symlink; fix it before changing protection"
@@ -2461,7 +2925,7 @@ def remove_protection(name: str) -> list[str]:
             raise ValueError(f"cannot safely modify config.json ({err})")
         else:
             try:
-                loaded = json.loads(raw.decode("utf-8-sig"))
+                loaded = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_object)
             except (ValueError, UnicodeDecodeError, RecursionError) as exc:
                 raise ValueError(
                     f"config.json is invalid ({exc}); fix it before changing protection"
@@ -2566,40 +3030,38 @@ def pause_daemon(minutes: float | str | None = None) -> dict:
     marker_path = sdir / "paused-by-user"
     sdir.mkdir(parents=True, exist_ok=True)
 
-    if parsed_minutes is not None and parsed_minutes == 0.0:
-        # Resume
-        try:
-            pause_path.unlink()
-        except OSError:
-            pass
-        try:
-            marker_path.unlink()
-        except OSError:
-            pass
-        _sync_state_after_ctl()
-        return {"paused": False}
+    with _pause_lock():
+        if parsed_minutes is not None and parsed_minutes == 0.0:
+            # Only absence is success. A real unlink failure must reach the CLI,
+            # not produce {"paused": false} while the existing pause persists.
+            for path in (pause_path, marker_path):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+            result = {"paused": False}
+        else:
+            now = time.time()
+            data: dict = {"set_at": now}
+            if parsed_minutes is not None:
+                clamped = max(1.0, min(1440.0, parsed_minutes))
+                data["paused_until"] = now + clamped * 60.0
+            else:
+                data["paused_until"] = None
 
-    now = time.time()
-    data: dict = {"set_at": now}
-    if parsed_minutes is not None:
-        clamped = max(1.0, min(1440.0, parsed_minutes))
-        data["paused_until"] = now + clamped * 60.0
-    else:
-        data["paused_until"] = None
+            tmp_pause = sdir / f".pause.json.tmp.{os.getpid()}"
+            tmp_pause.write_text(json.dumps(data, allow_nan=False), encoding="utf-8")
+            _atomic_replace(tmp_pause, pause_path)
 
-    tmp_pause = sdir / f".pause.json.tmp.{os.getpid()}"
-    tmp_pause.write_text(json.dumps(data, allow_nan=False), encoding="utf-8")
-    _atomic_replace(tmp_pause, pause_path)
-
-    tmp_marker = sdir / f".paused-by-user.tmp.{os.getpid()}"
-    try:
-        tmp_marker.write_text("", encoding="utf-8")
-        _atomic_replace(tmp_marker, marker_path)
-    except OSError:
-        pass
-
+            tmp_marker = sdir / f".paused-by-user.tmp.{os.getpid()}"
+            try:
+                tmp_marker.write_text("", encoding="utf-8")
+                _atomic_replace(tmp_marker, marker_path)
+            except OSError:
+                pass
+            result = {"paused": True, **data}
     _sync_state_after_ctl()
-    return {"paused": True, **data}
+    return result
 
 
 def resume_daemon() -> dict:
@@ -2875,14 +3337,34 @@ def main() -> int:
                              "for indefinite, 0 to resume)")
     parser.add_argument("--resume", action="store_true",
                         help="resume reclaim (alias for --pause 0)")
+    parser.add_argument("--observe-only", choices=("on", "off"),
+                        help="persist observation mode; does not restart a running daemon")
+    parser.add_argument("--plan", action="store_true",
+                        help="read-only preview; combine with --relieve or --sweep-cache")
     parser.add_argument("--json", action="store_true",
                         help="output as JSON (for --doctor and --history)")
     args = parser.parse_args()
 
-    if args.protected_add and args.protected_remove:
-        print("ram-keeper: pass only one of --protected-add and --protected-remove",
-              file=sys.stderr)
+    verbs = [args.once, args.daemon, args.relieve, args.sweep_cache,
+             args.protected_add is not None, args.protected_remove is not None,
+             args.doctor, args.history is not None, args.pause is not None,
+             args.resume, args.observe_only is not None]
+    if (sum(bool(v) for v in verbs) > 1 or
+            (args.plan and any(verbs) and not (args.relieve or args.sweep_cache))):
+        print("ram-keeper: conflicting command verbs", file=sys.stderr)
         return 2
+
+    if args.observe_only is not None:
+        try:
+            result = set_observe_only(args.observe_only == "on")
+        except ValueError as exc:
+            print(f"ram-keeper: {exc}", file=sys.stderr)
+            return 2
+        except (OSError, ImportError) as exc:
+            print(f"ram-keeper: mode could not be confirmed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, allow_nan=False))
+        return 0
 
     if args.protected_remove:
         try:
@@ -2942,6 +3424,11 @@ def main() -> int:
 
     steward = Steward()
 
+    if args.plan:
+        print(json.dumps(steward.plan(force=args.relieve or args.sweep_cache,
+                                     cache_only=args.sweep_cache), allow_nan=False))
+        return 0
+
     if args.once:
         # Prefer the daemon's published snapshot: it carries the forecast.
         published = published_snapshot()
@@ -2951,12 +3438,17 @@ def main() -> int:
             check_pause = getattr(steward, "_check_pause", None)
             if callable(check_pause):
                 check_pause()
-            print(json.dumps(steward.snapshot(), default=str))
+            snap = steward.snapshot()
+            snap["decision"] = steward._plan(
+                snap, False, False, "observe" if snap.get("observe_only") else "active")
+            print(json.dumps(snap, default=str))
         return 0
 
     if args.relieve or args.sweep_cache:
         result = steward.sweep_cache() if args.sweep_cache else steward.relieve(force=True)
         print(json.dumps(result, default=str))
+        if result.get("observe_only") is True:
+            return 0  # no simulated state/session/log mutations
         existing = published_snapshot(max_age=86400) or {}
         rec_manual = getattr(steward, "record_manual_session_stats", None)
         merged_stats = (
@@ -2993,11 +3485,17 @@ def main() -> int:
                 fresh["checked_at"] = prior_hb
             else:
                 fresh["checked_at"] = 0
+        if "observe_only" in result:
+            fresh["observe_only"] = result["observe_only"]
+        if "decision" in result:
+            fresh["decision"] = result["decision"]
         fresh["relief"] = {
             "acted": bool(result.get("acted")),
             "reason": str(result.get("reason") or ""),
             "skipped_anon": str(result.get("skipped_anon") or ""),
         }
+        if type(result.get("freed")) is int:
+            fresh["relief"]["freed"] = result["freed"]
         steward.publish(fresh)
         return 0
 
