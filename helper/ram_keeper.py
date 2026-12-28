@@ -565,27 +565,35 @@ def zram_stats() -> dict:
     slow machine. Collapsing them hides the only distinction that matters.
     """
     devices = []
+    complete = False
     try:
         # /proc/swaps reports Size and Used in KiB. No swapon process.
         lines = Path("/proc/swaps").read_text().splitlines()
+        complete = bool(lines and lines[0].split() == ["Filename", "Type", "Size", "Used", "Priority"])
         for line in lines[1:]:
             parts = line.split()
-            if len(parts) < 4:
+            if not parts:
+                continue
+            if len(parts) != 5:
+                complete = False
                 continue
             name = parts[0]
             try:
                 size_val = int(parts[2]) * 1024
                 used_val = int(parts[3]) * 1024
-            except (ValueError, IndexError):
-                continue  # skip this line, not the whole loop
-            # Determine if this is a RAM-backed device by checking if it
-            # is a zram block device (e.g. /dev/zram0, /dev/zram1).
-            # Using path substring like "zram" in name.lower() is wrong:
-            # a swapfile at /swap/zram-backup.swap would be classified
-            # as RAM-backed.
-            dev_basename = name.rsplit("/", 1)[-1] if "/" in name else name
-            ram_backed = dev_basename.startswith("zram")
+                priority = int(parts[4])
+            except ValueError:
+                complete = False
+                continue
+            if not (0 <= used_val <= size_val):
+                complete = False
+                continue
+            # Only a canonical kernel zram block device can authorize the
+            # anonymous pass. A swap *file* called zram0 is still disk swap.
+            ram_backed = (parts[1] == "partition" and
+                          re.fullmatch(r"/dev/zram[0-9]+", name) is not None)
             devices.append({
+                "priority": priority,
                 "name": name,
                 "type": parts[1],
                 "size": size_val,
@@ -593,35 +601,46 @@ def zram_stats() -> dict:
                 "ram_backed": ram_backed,
             })
     except (OSError, ValueError, IndexError):
-        pass
-    return {"devices": devices,
+        complete = False
+    return {"complete": complete, "devices": devices,
             "used": sum(d["used"] for d in devices),
             "size": sum(d["size"] for d in devices),
             "disk_used": sum(d["used"] for d in devices if not d["ram_backed"]),
             "ram_used": sum(d["used"] for d in devices if d["ram_backed"])}
 
 
-def zram_has_room(zram: dict | None, margin: int = 64 * 1024 * 1024) -> bool:
-    """True when some RAM-backed swap device can still take anonymous pages.
+def zram_anon_budget(zram: dict | None, margin: int = 64 * 1024 * 1024) -> int:
+    """Snapshot headroom on zram that the kernel prefers to *every* disk.
 
-    Disk swap does not count. A full zram, or no zram at all, must not push
-    app memory onto the slow swapfile.
+    Equal swap priorities can be interleaved. A mixed configuration with
+    unreadable priorities cannot prove that zram has precedence. Keep a
+    per-device reserve; this is a conservative estimate, not a reservation
+    against concurrent kernel or application activity.
     """
-    if not isinstance(zram, dict):
-        return False
-    devices = zram.get("devices") or []
-    if not isinstance(devices, list):
-        return False
+    if not isinstance(zram, dict) or zram.get("complete") is False:
+        return 0  # An unreadable row may hide disk swap of equal/higher priority.
+    devices = zram.get("devices")
+    if not isinstance(devices, list) or any(not isinstance(d, dict) for d in devices):
+        return 0
+    disk_priorities = [d.get("priority") for d in devices if d.get("ram_backed") is not True]
+    if any(type(p) is not int for p in disk_priorities):
+        return 0
+    highest_disk = max(disk_priorities, default=None)
+    room = 0
     for dev in devices:
-        if not isinstance(dev, dict) or not dev.get("ram_backed"):
+        if dev.get("ram_backed") is not True:
             continue
-        try:
-            free = int(dev.get("size") or 0) - int(dev.get("used") or 0)
-        except (TypeError, ValueError):
+        priority = dev.get("priority")
+        if highest_disk is not None and (type(priority) is not int or priority <= highest_disk):
             continue
-        if free > margin:
-            return True
-    return False
+        size, used = dev.get("size"), dev.get("used")
+        if type(size) is int and type(used) is int and 0 <= used <= size:
+            room += max(0, size - used - margin)
+    return room
+
+
+def zram_has_room(zram: dict | None, margin: int = 64 * 1024 * 1024) -> bool:
+    return zram_anon_budget(zram, margin) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -1499,30 +1518,28 @@ class Steward:
         """
         before = _read_int(group.path / "memory.current", -1)
         before_swap = cgroup_swap(group.path)
-        outcome = "unknown"
-        # A cache pass must not swap anonymous pages. `swappiness=0` asks the
-        # kernel for that. Older kernels reject the token with EINVAL; then
-        # the plain byte count is the only write they accept.
-        payloads = [f"{int(amount)} swappiness=0", str(int(amount))] if cache_only else [str(int(amount))]
-        for index, payload in enumerate(payloads):
-            try:
-                with open(group.reclaim_file, "w", encoding="utf-8") as handle:
-                    handle.write(payload)
-                outcome = "ok"
-                break
-            except FileNotFoundError:
-                outcome = "gone"
-                break
-            except PermissionError:
-                outcome = "denied"
-                break
-            except OSError as e:
-                if cache_only and index == 0 and e.errno == errno.EINVAL:
-                    continue
-                # EAGAIN means "could not free that much right now" — the kernel
-                # still reclaimed everything it could. Not a failure.
-                outcome = "eagain" if e.errno == 11 else f"error:{e.errno}"
-                break
+        # Do not silently downgrade the explicit cache request to the
+        # kernel's default reclaim policy (which can swap anonymous pages).
+        payload = f"{int(amount)} swappiness=0" if cache_only else str(int(amount))
+        try:
+            with open(group.reclaim_file, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            outcome = "ok"
+        except FileNotFoundError:
+            return Action(group.label, amount, 0, 0, "gone")
+        except PermissionError:
+            return Action(group.label, amount, 0, 0, "denied")
+        except OSError as e:
+            if cache_only and e.errno == errno.EINVAL:
+                # Rejected before reclaim: do not attribute concurrent changes
+                # in this cgroup to a request the kernel did not accept.
+                return Action(label=group.label, requested=amount, freed=0,
+                              swapped_out=0, outcome="cache-only-unsupported")
+            # Only EAGAIN documents partially completed reclaim. Unknown
+            # errors still cost a request, but never earn a claim of freed RAM.
+            if e.errno != errno.EAGAIN:
+                return Action(group.label, amount, 0, 0, f"error:{e.errno}")
+            outcome = "eagain"
 
         self._settle()
         after = _read_int(group.path / "memory.current", -1)
@@ -1533,10 +1550,10 @@ class Steward:
             # 0 is a legitimate reading; an unreadable file is not.
             freed = 0
             swapped = 0
-            # If we got EAGAIN and then the cgroup vanished during _settle(),
-            # the honest outcome is "gone", not "eagain".
+            # We already submitted a request. Unlike ENOENT before a write,
+            # losing an accounting sample must not refund the request budget.
             if outcome in ("ok", "eagain"):
-                outcome = "gone"
+                outcome = "accounting-unavailable-after-write"
         else:
             freed = max(0, before - after)
             swapped = max(0, after_swap - before_swap)
@@ -1729,10 +1746,10 @@ class Steward:
         # service that is itself protected.
         _never = set(self.config["never_reclaim"])
         _floor = int(self.config["min_target_bytes"])
-        _zram_ok_for_avail = zram_has_room(snap.get("zram"))
+        anon_room = zram_anon_budget(snap.get("zram"))
         available = sum(
             (g.get("reclaimable") or 0)
-            + ((g.get("anon") or 0) if (not cache_only and g.get("swapable", True) and _zram_ok_for_avail) else 0)
+            + ((g.get("anon") or 0) if (not cache_only and g.get("swapable", True) and anon_room > 0) else 0)
             for g in snap_groups
             if not g.get("protected")
             and not names_match(g.get("name") or "", _never)
@@ -1796,19 +1813,13 @@ class Steward:
                     continue
                 action = self.reclaim_from(group, ask, cache_only=True)
                 actions.append(action)
-                # A cgroup that vanished, or one we may not write, did not take
-                # any of the budget. Charging it anyway ends the pass on a miss.
-                # On EAGAIN/error with 0 freed, deduct only what was actually
-                # freed — not the full ask — to avoid starving Pass 2.
-                if action.outcome in ("gone", "denied"):
-                    pass  # do not charge the budget
-                elif action.outcome in ("ok",):
+                # ENOENT, permission denial, and an explicitly rejected
+                # cache-only mode did not submit reclaim work. EAGAIN can
+                # mean partially completed work. Charge requests, not the
+                # observed drop (which concurrent allocations can mask).
+                if action.outcome not in ("gone", "denied", "cache-only-unsupported"):
                     budget -= ask
                     asked_bytes[group.name] = asked_bytes.get(group.name, 0) + ask
-                else:
-                    # EAGAIN / error: charge only what was freed
-                    budget -= max(action.cgroup_freed, 0)
-                    asked_bytes[group.name] = asked_bytes.get(group.name, 0) + max(action.cgroup_freed, 0)
 
         # Pass 2: anonymous memory to zram. Target the single biggest holder
         # rather than spreading thin slices across everything: one process
@@ -1824,11 +1835,11 @@ class Steward:
                 and psi_data.get("full_avg10", 0.0) >= psi_full_abort):
             skipped_anon = "psi-full-thrash"
             cache_only = True
-        elif budget > 0 and not cache_only and not zram_has_room(snap.get("zram")):
+        elif budget > 0 and not cache_only and not anon_room:
             # Disk swap is not a fallback. Cache was the action that was
             # allowed; anonymous pages stay where they are, and the pass says so.
             skipped_anon = "no-zram-room"
-        elif budget > 0 and not cache_only and zram_has_room(snap.get("zram")):
+        elif budget > 0 and not cache_only and anon_room:
             for group in sorted(candidates, key=lambda g: g.anon, reverse=True):
                 if budget <= 0:
                     break
@@ -1838,7 +1849,7 @@ class Steward:
                 # guaranteed EAGAIN that wastes the pass's budget.
                 if not group.swapable:
                     continue
-                ask = min(budget, group.anon, remaining_slice(group))
+                ask = min(budget, anon_room, group.anon, remaining_slice(group))
                 if ask < 16 * 1024 * 1024:
                     continue
                 if not force:
@@ -1849,13 +1860,12 @@ class Steward:
                 actions.append(action)
                 if action.outcome in ("gone", "denied"):
                     continue
-                if action.outcome == "ok":
-                    budget -= ask
-                    asked_bytes[group.name] = asked_bytes.get(group.name, 0) + ask
-                else:
-                    # EAGAIN / error: charge only what was freed
-                    budget -= max(action.cgroup_freed, 0)
-                    asked_bytes[group.name] = asked_bytes.get(group.name, 0) + max(action.cgroup_freed, 0)
+                # Charge the full request against the observed swap headroom.
+                # A partial reclaim can move pages even when memory.current
+                # barely changes because the victim is allocating concurrently.
+                anon_room -= ask
+                budget -= ask
+                asked_bytes[group.name] = asked_bytes.get(group.name, 0) + ask
                 try:
                     pause = float(self.config.get("anon_reclaim_cooldown", 90.0))
                 except (TypeError, ValueError):
@@ -1903,11 +1913,13 @@ class Steward:
         if real:
             self._record_session_stats(total_freed, label=real[0].label if real else "")
         reason = f"state={state}, free={free_percent}%, target={target_free}%"
+        if cache_only and actions and all(a.outcome == "cache-only-unsupported" for a in actions):
+            reason = "Kernel rejected cache-only reclaim; no unrestricted retry was made"
         if skipped_anon:
             if skipped_anon == "psi-full-thrash":
                 reason = "PSI full indicates system thrashing; anonymous reclaim aborted to avoid worsening pressure"
             else:
-                reason = "No ram-backed swap with room, so app memory was not moved to disk swap"
+                reason = "No verified higher-priority zram headroom; skipped anonymous reclaim"
         summary = {
             "acted": bool(real),
             "reason": reason,

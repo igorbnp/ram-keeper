@@ -42,6 +42,16 @@ lower. There's no reason to raise it — the daemon does nothing when healthy.
 |---|---|---|
 | `cache_first` | `true` | Drop page cache before touching anonymous memory. Set to `false` only if you're convinced the cache churn is hurting more than it helps — normally it never does. |
 
+## Swap and request safety
+
+Anonymous reclaim requires a complete, readable swap inventory and verified
+headroom on higher-priority zram devices when disk swap is active. The service
+reserves a 64 MiB logical margin per device in its estimate and charges accepted
+or partial requests against the full per-pass and per-victim budget, even when
+post-write accounting cannot be read. It does not alter swap priorities or
+reserve space in the kernel. If `swappiness=0` is rejected, the cache-only
+operation does not retry with the default swap policy.
+
 ## Why `max_victim_fraction` exists
 
 It is not a tuning knob; it is a safety limit, and it exists because of a

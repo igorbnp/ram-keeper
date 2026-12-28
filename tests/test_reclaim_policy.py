@@ -145,6 +145,26 @@ def test_total_asked_per_victim_never_exceeds_its_slice(monkeypatch, recorder):
         f"above its {slice_bytes // MB}MB slice")
 
 
+def test_partial_eagain_charges_bytes_requested_across_victims_and_phases(tmp_path):
+    st = steward_with(max_reclaim_per_pass=192 * MB, max_victim_fraction=25)
+    st.log_path = tmp_path / "events.jsonl"
+    calls = []
+
+    def partial(group, amount, cache_only=False):
+        calls.append((group.name, amount))
+        # Partial work or rapid refault: the accounting moved only 1 MiB.
+        return rk.Action(group.label, amount, MB, 0, "eagain", MB)
+
+    st.reclaim_from = partial
+    groups = [make_group(name, 512 * MB, anon=350 * MB, reclaimable=40 * MB)
+              for name in ("app-a.scope", "app-b.scope")]
+    result = st.relieve(make_snapshot(groups), force=True)
+    assert sum(amount for _, amount in calls) == 192 * MB
+    assert all(sum(amount for name, amount in calls if name == g["name"]) <= 128 * MB
+               for g in groups)
+    assert result["freed"] == len(calls) * MB   # Never report the charged budget as freed.
+
+
 def test_cache_is_asked_before_anon(monkeypatch, recorder):
     """Ordering is the policy: cheap and invisible pages go first."""
     steward = steward_with(max_reclaim_per_pass=4096 * MB)
@@ -331,7 +351,7 @@ def test_gone_or_denied_does_not_spend_the_budget():
     assert reply.names == ["app-gone.scope", "app-denied.scope", "app-live.scope"]
 
 
-def test_cache_write_uses_swappiness_zero_and_falls_back(tmp_path, monkeypatch):
+def test_rejected_cache_only_request_never_retries_with_default_swappiness(tmp_path, monkeypatch):
     import errno
     steward = steward_with()
     path, group = _fake_cgroup(tmp_path, current=100 * MB, with_reclaim_file=True)
@@ -357,13 +377,91 @@ def test_cache_write_uses_swappiness_zero_and_falls_back(tmp_path, monkeypatch):
 
     monkeypatch.setattr("builtins.open", fake_open)
     action = steward.reclaim_from(group, 32 * MB, cache_only=True)
-    assert writes == [f"{32 * MB} swappiness=0", str(32 * MB)]
-    assert action.outcome == "ok"
+    assert writes == [f"{32 * MB} swappiness=0"]
+    assert action.outcome == "cache-only-unsupported"
+    assert (action.freed, action.cgroup_freed, action.swapped_out) == (0, 0, 0)
 
     writes.clear()
     action = steward.reclaim_from(group, 32 * MB, cache_only=False)
     assert writes == [str(32 * MB)]
     assert action.outcome == "ok"
+
+
+def test_disk_swap_named_like_zram_does_not_enable_anon(monkeypatch, tmp_path):
+    # Parse kernel-shaped input, then drive the real policy instead of
+    # pre-setting ram_backed in the fixture. No real reclaim or kernel writes.
+    from unittest.mock import patch
+    swaps = ("Filename Type Size Used Priority\n"
+             "/swap/zram-backup.swap file 1048576 1024 -2\n"
+             "/dev/zram2 file 1048576 1024 -1\n"
+             "/dev/zram-old partition 1048576 1024 1\n")
+    with patch("pathlib.Path.read_text", return_value=swaps):
+        swap = rk.zram_stats()
+    assert swap["disk_used"] == 3 * MB and swap["ram_used"] == 0
+    steward = steward_with()
+    steward.log_path = tmp_path / "events.jsonl"
+    recorder = Recorder()
+    monkeypatch.setattr(steward, "reclaim_from", recorder)
+    group = make_group("app-editor.scope", current=800 * MB, anon=700 * MB)
+    steward.relieve(make_snapshot([group], zram=swap))
+    assert not recorder.asks
+
+    # A matching multi-digit kernel block device still enables the phase.
+    with patch("pathlib.Path.read_text", return_value=swaps + "/dev/zram12 partition 1048576 1024 100\n"):
+        good_swap = rk.zram_stats()
+    assert good_swap["ram_used"] == MB
+    steward.relieve(make_snapshot([group], zram=good_swap))
+    assert recorder.asks and recorder.cache_only == [False]
+
+
+@pytest.mark.parametrize("disk_prio,expected_anon_mb", [
+    ("101", 0), ("100", 0), ("?", 0), ("99", 48),
+])
+def test_mixed_swap_priority_and_remaining_room_bound_the_actual_requests(
+        tmp_path, disk_prio, expected_anon_mb):
+    from unittest.mock import patch
+    swaps = ("Filename Type Size Used Priority\n"
+             "/dev/zram3 partition 114688 0 100\n"
+             f"/swap/swapfile file 1048576 0 {disk_prio}\n")
+    with patch("pathlib.Path.read_text", return_value=swaps):
+        swap = rk.zram_stats()
+    steward = steward_with(max_victim_fraction=25, max_reclaim_per_pass=512 * MB)
+    steward.log_path = tmp_path / "events.jsonl"
+    recorder = Recorder()
+    steward.reclaim_from = recorder
+    groups = [make_group("app-a.scope", 100 * MB, anon=96 * MB),
+              make_group("app-b.scope", 100 * MB, anon=96 * MB)]
+    steward.relieve(make_snapshot(groups, zram=swap), force=True)
+    assert sum(amount for _, amount in recorder.asks) == expected_anon_mb * MB
+    if expected_anon_mb:
+        assert [amount // MB for _, amount in recorder.asks] == [25, 23]
+
+
+def test_partial_swap_table_never_authorizes_anon_even_when_zram_looks_suitable():
+    from unittest.mock import patch
+    table = ("Filename Type Size Used Priority\n"
+             "/dev/zram0 partition 524288 0 1\n"
+             "/swap/fast file unreadable 0 100\n")
+    with patch("pathlib.Path.read_text", return_value=table):
+        swap = rk.zram_stats()
+    assert swap["complete"] is False
+    assert not rk.zram_has_room(swap)
+
+
+def test_denied_request_is_not_credited_for_concurrent_release(tmp_path, monkeypatch):
+    path, group = _fake_cgroup(tmp_path, current=100 * MB, with_reclaim_file=True)
+    st = steward_with()
+    real_open = open
+
+    def denied(file, mode="r", *args, **kwargs):
+        if Path(file) == group.reclaim_file and "w" in mode:
+            (path / "memory.current").write_text(str(20 * MB))
+            raise PermissionError("kernel rejected this request")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", denied)
+    action = st.reclaim_from(group, 80 * MB)
+    assert (action.outcome, action.freed, action.cgroup_freed) == ("denied", 0, 0)
 
 
 def test_unreadable_after_value_is_not_treated_as_zero(tmp_path, monkeypatch):
@@ -383,6 +481,7 @@ def test_unreadable_after_value_is_not_treated_as_zero(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rk, "_read_int", flaky_read_int)
     action = steward.reclaim_from(group, 10 * MB)
+    assert action.outcome == "accounting-unavailable-after-write"
     assert action.freed == 0, (
         "an unreadable memory.current after the write was reported as if the "
         f"cgroup had emptied: {action.freed // MB}MB")

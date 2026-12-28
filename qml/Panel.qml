@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls as Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -42,8 +43,17 @@ Panel {
   }
   readonly property var forecast: root.loaded
     ? Model.forecastForSnapshot(root.snap) : null
-  readonly property var sessionImpact: root.loaded
+  readonly property var sessionImpact: root.detailsOpen && root.loaded
     ? Model.sessionImpactRow(root.snap, root.liveNow) : null
+
+  // Keep the everyday view cheap: don't build or sort process lists until asked.
+  readonly property bool detailsOpen: detailsButton.checked
+  readonly property var processRows: root.detailsOpen && root.loaded && !Model.isUnknown(root.state)
+    ? Model.reclaimableGroups(root.snap, 8) : []
+  readonly property var protectedRows: root.detailsOpen && root.loaded && !Model.isUnknown(root.state)
+    ? Model.protectedGroups(root.snap) : []
+  readonly property var swapDetails: root.detailsOpen && root.loaded && !Model.isUnknown(root.state)
+    ? Model.swapRows(root.snap) : []
 
   // True once the service object exists. Every control that calls into it must
   // gate on this, not on `!busy`: a null keeper makes `busy` false, so the busy
@@ -129,10 +139,28 @@ Panel {
 
     PanelKeyCatcher {
       id: keyCatcher
+      objectName: "memoryPanelKeys"
+      property bool disclosureKeyHeld: false
       anchors.fill: parent
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
+      // The shell reserves Tab/Escape for navigation. Listen to its text-key
+      // signal instead of replacing the shell's shared key dispatcher.
+      Connections {
+        target: keyCatcher
+        ignoreUnknownSignals: true
+        function onTextKey(text, modifiers) {
+          if (text === "d" && modifiers === Qt.NoModifier && !keyCatcher.disclosureKeyHeld) {
+            keyCatcher.disclosureKeyHeld = true
+            detailsButton.toggle()
+          }
+        }
+      }
+      Keys.onReleased: function(event) {
+        if (event.key === Qt.Key_D) keyCatcher.disclosureKeyHeld = false
+      }
+      onActiveFocusChanged: if (!activeFocus) disclosureKeyHeld = false
       Keys.onUpPressed: flickable.contentY = Math.max(0, flickable.contentY - 40)
       Keys.onDownPressed: {
         var maxY = Math.max(0, flickable.contentHeight - flickable.height)
@@ -182,7 +210,7 @@ Panel {
           title: root.loaded
             ? (Model.isUnknown(root.state)
                 ? "No memory reading"
-                : Model.stateLabel(root.state) + " · " + root.percentText + " free")
+                : Model.stateLabel(root.state) + " · " + root.percentText + " available")
             : "Measuring memory…"
           meta: root.loaded ? Model.heroMeta(root.snap, root.liveNow) : ""
           detail: root.busy ? "Reclaiming memory…"
@@ -195,7 +223,7 @@ Panel {
                 : (root.daemonUp ? "Automatic protection is on" : "Automatic protection is off")
               foreground: root.daemonUp ? root.foreground : root.urgentColor
               hoverColor: root.daemonUp ? root.foreground : root.urgentColor
-              enabled: root.actionsReady
+              enabled: root.actionsReady && !root.ctlBusy
               onClicked: {
                 if (!root.keeper) return
                 root.daemonUp ? root.keeper.stopDaemon() : root.keeper.startDaemon()
@@ -225,7 +253,7 @@ Panel {
           wrapMode: Text.Wrap
         }
 
-        // The stacked bar: apps / cache / free.
+        // The strip uses physical buckets; unused is not the headline MemAvailable.
         Item {
           visible: root.loaded && !Model.isUnknown(root.state)
             && root.snap.memory_breakdown_valid !== false
@@ -261,8 +289,8 @@ Panel {
           }
         }
 
-        // Legend doubles as the exact numbers.
-        Row {
+        // Wrap the legend rather than clipping its final value on a narrow panel.
+        Flow {
           visible: root.loaded && !Model.isUnknown(root.state)
             && root.snap.memory_breakdown_valid !== false
           width: parent.width
@@ -299,12 +327,35 @@ Panel {
           }
         }
 
-        // -------------------------------------------------------- actions
+        // The protection state and any error must stay outside the disclosure.
+        Text {
+          width: parent.width
+          visible: root.loaded
+          text: Model.watchLine(root.snap, root.daemonUp, root.liveNow)
+          textFormat: Text.PlainText
+          color: root.daemonUp ? root.foreground : root.urgentColor
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        Text {
+          width: parent.width
+          visible: root.actionsReady && !!root.keeper.lastError
+          text: root.keeper ? root.keeper.lastError : ""
+          textFormat: Text.PlainText
+          color: root.urgentColor
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
         Row {
           width: parent.width
           spacing: Style.space(8)
 
           Button {
+            id: relieveButton
             width: (parent.width - Style.space(8)) / 2
             text: root.keeper && root.keeper.activeAction === "relieve" ? "Working…" : "Free memory now"
             enabled: root.actionsReady && !root.busy
@@ -313,21 +364,55 @@ Panel {
             onClicked: if (root.keeper) root.keeper.relieve()
           }
 
-          Button {
+          Controls.Button {
+            id: detailsButton
+            objectName: "memoryDetails"
             width: (parent.width - Style.space(8)) / 2
-            text: root.keeper && root.keeper.activeAction === "sweep" ? "Working…" : "Drop cache"
-            enabled: root.actionsReady && !root.busy
-            foreground: root.foreground
-            accent: root.accentColor
-            onClicked: if (root.keeper) root.keeper.sweep()
+            height: relieveButton.height
+            checkable: true
+            hoverEnabled: true
+            text: checked ? "Hide details" : "Show details"
+            Accessible.description: "Pressure, processes and manual controls. Shortcut: D."
+            onCheckedChanged: if (!checked) flickable.contentY = 0
+            Keys.onReturnPressed: toggle()
+            Keys.onEnterPressed: toggle()
+
+            contentItem: Text {
+              text: detailsButton.text
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              horizontalAlignment: Text.AlignHCenter
+              verticalAlignment: Text.AlignVCenter
+              elide: Text.ElideRight
+            }
+            background: Rectangle {
+              radius: Style.cornerRadius
+              color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b,
+                             detailsButton.down ? 0.15 : detailsButton.hovered ? 0.08 : 0)
+              border.width: detailsButton.visualFocus ? 2 : 1
+              border.color: detailsButton.visualFocus ? root.accentColor
+                : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.35)
+            }
           }
+        }
+
+        Button {
+          visible: root.detailsOpen
+          width: parent.width
+          text: root.keeper && root.keeper.activeAction === "sweep" ? "Working…" : "Drop cache"
+          enabled: root.actionsReady && !root.busy
+          foreground: root.foreground
+          accent: root.accentColor
+          onClicked: if (root.keeper) root.keeper.sweep()
         }
 
         // ---------------------------------------------- F2: snooze / pause
         Row {
           width: parent.width
           spacing: Style.space(8)
-          visible: root.actionsReady
+          visible: root.detailsOpen && root.actionsReady
 
           Button {
             width: (parent.width - Style.space(8) * 2) / 3
@@ -363,7 +448,7 @@ Panel {
 
         Text {
           width: parent.width
-          visible: root.pausedOrSnoozed
+          visible: root.detailsOpen && root.pausedOrSnoozed
           text: {
             var ps = Model.parsePauseState(root.snap, root.liveNow)
             if (ps.paused) return ps.label
@@ -380,11 +465,12 @@ Panel {
           wrapMode: Text.WordWrap
         }
 
-        PanelSeparator { width: parent.width; foreground: root.foreground }
+        PanelSeparator { width: parent.width; visible: root.detailsOpen; foreground: root.foreground }
 
         // ------------------------------------------------------- pressure
         PanelSectionHeader {
           width: parent.width
+          visible: root.detailsOpen
           text: "PRESSURE"
           foreground: root.foreground
         }
@@ -392,7 +478,7 @@ Panel {
         Item {
           width: parent.width
           height: Style.font.body * 1.7
-          visible: root.loaded && root.forecast !== null
+          visible: root.detailsOpen && root.loaded && root.forecast !== null
 
           readonly property color fcColor: {
             if (!root.forecast) return root.foreground
@@ -431,6 +517,7 @@ Panel {
           width: parent.width
           height: Style.font.body * 1.7
 
+          visible: root.detailsOpen
           readonly property var psi: root.loaded ? Model.psiRow(root.snap.psi) : ({ stallPercent: 0, severity: "ok" })
           readonly property color psiColor: psi.severity === "critical" ? root.urgentColor
             : (psi.severity === "warning" || psi.severity === "notice"
@@ -461,7 +548,7 @@ Panel {
 
         // ---------------------------------------------------------- swap
         Repeater {
-          model: root.loaded && !Model.isUnknown(root.state) ? Model.swapRows(root.snap) : []
+          model: root.swapDetails
 
           Item {
             required property var modelData
@@ -527,9 +614,8 @@ Panel {
 
         Text {
           width: parent.width
-          visible: root.loaded && !Model.isUnknown(root.state)
-            && Model.swapRows(root.snap).length > 0
-          text: "Swap on zram stays in RAM — it costs CPU, not speed. Only disk swap is slow."
+          visible: !Model.isUnknown(root.state) && root.swapDetails.length > 0
+          text: "Swap on zram stays in RAM. Disk swap writes pages to storage."
           textFormat: Text.PlainText
           color: Qt.darker(root.foreground, 1.55)
           font.family: Style.font.family
@@ -537,17 +623,18 @@ Panel {
           wrapMode: Text.WordWrap
         }
 
-        PanelSeparator { width: parent.width; foreground: root.foreground }
+        PanelSeparator { width: parent.width; visible: root.detailsOpen; foreground: root.foreground }
 
         // ------------------------------------------------------ processes
         PanelSectionHeader {
           width: parent.width
+          visible: root.detailsOpen
           text: "AVAILABLE TO RECLAIM"
           foreground: root.foreground
         }
 
         Repeater {
-          model: root.loaded && !Model.isUnknown(root.state) ? Model.reclaimableGroups(root.snap, 8) : []
+          model: root.processRows
 
           Item {
             required property var modelData
@@ -625,9 +712,9 @@ Panel {
 
         Text {
           width: parent.width
-          visible: root.loaded && !Model.isUnknown(root.state)
-            && Model.reclaimableGroups(root.snap, 8).length === 0
-          text: "Nothing above the noise floor — every app is small right now."
+          visible: root.detailsOpen && root.loaded && !Model.isUnknown(root.state)
+            && root.processRows.length === 0
+          text: "Nothing above the noise floor for reclaim."
           textFormat: Text.PlainText
           color: Qt.darker(root.foreground, 1.55)
           font.family: Style.font.family
@@ -638,14 +725,14 @@ Panel {
         // ------------------------------------------------- protected list
         PanelSectionHeader {
           width: parent.width
-          visible: root.loaded && !Model.isUnknown(root.state)
-            && Model.protectedGroups(root.snap).length > 0
+          visible: root.detailsOpen && root.loaded && !Model.isUnknown(root.state)
+            && root.protectedRows.length > 0
           text: "NEVER RECLAIMED"
           foreground: root.foreground
         }
 
         Repeater {
-          model: root.loaded && !Model.isUnknown(root.state) ? Model.protectedGroups(root.snap) : []
+          model: root.protectedRows
 
           Item {
             required property var modelData
@@ -708,9 +795,9 @@ Panel {
         Column {
           width: parent.width
           spacing: Style.space(8)
-          visible: root.sessionImpact !== null
+          visible: root.detailsOpen && root.sessionImpact !== null
 
-          PanelSeparator { width: parent.width; foreground: root.foreground }
+          PanelSeparator { width: parent.width; visible: root.detailsOpen; foreground: root.foreground }
 
           Text {
             width: parent.width
@@ -724,35 +811,6 @@ Panel {
           }
         }
 
-        // ---------------------------------------------------------- footer
-        PanelSeparator { width: parent.width; visible: root.loaded; foreground: root.foreground }
-
-        Row {
-          width: parent.width
-          visible: root.loaded
-          spacing: Style.space(8)
-
-          Text {
-            width: parent.width
-            text: Model.watchLine(root.snap, root.daemonUp, root.liveNow)
-            textFormat: Text.PlainText
-            color: root.daemonUp ? Qt.darker(root.foreground, 1.5) : root.urgentColor
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
-        }
-
-        Text {
-          width: parent.width
-          visible: root.keeper !== null && root.keeper.lastError !== ""
-          text: root.keeper ? root.keeper.lastError : ""
-          textFormat: Text.PlainText
-          color: root.urgentColor
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
-        }
         }
       }
     }

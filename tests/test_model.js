@@ -145,11 +145,46 @@ const blocked = {
   state: "critical",
   relief: { acted: false, skipped_anon: "no-zram-room" }
 };
-check("a blocked swap is not called reclaiming",
-  M.watchLine(blocked, true).indexOf("disk swap") >= 0
-  && M.watchLine(blocked, true).indexOf("reclaiming now") < 0);
-check("a manual result does not call a blocked swap comfortable",
-  M.summaryLine({ acted: false, skipped_anon: "no-zram-room" }).indexOf("disk swap") >= 0);
+const split = {state:"ok", mem_total:8*1024**3, mem_available:3*1024**3, mem_used:6*1024**3,
+  anon_and_kernel:4*1024**3, cached:2*1024**3, free_percent:37.5};
+check("available headroom and unused physical pages have distinct labels",
+  M.barTooltip(split).startsWith("38% memory available")
+  && M.memorySegments(split).some(row => row.label === "Unused" && row.bytes === 2*1024**3));
+check("a stopped daemon without a pause marker is not labelled paused",
+  M.watchLine({state:"ok",paused:false},false) === "Automatic protection is not running");
+check("an explicit pause still identifies the user's pause",
+  /paused/i.test(M.watchLine({state:"ok",paused:true},false)));
+const blockedLine = M.watchLine(blocked, true);
+check("a refused anonymous pass does not infer what the kernel swapped",
+  /zram/i.test(blockedLine) && /skipped/i.test(blockedLine)
+  && !/disk swap|reclaiming now|dropped cache/i.test(blockedLine));
+check("a partially successful pass reports only measured bytes",
+  M.summaryLine({acted:true, freed:1024*1024, skipped_anon:"no-zram-room"})
+    === "freed 1.0 MB · App-memory reclaim skipped: no eligible zram space.");
+check("watching a partial pass does not claim that cache was dropped",
+  !/dropped cache|disk swap/i.test(M.watchLine({state:"tight",
+    relief:{acted:true,skipped_anon:"no-zram-room"}},true)));
+const unsupported = "Kernel rejected cache-only reclaim; no unrestricted retry was made";
+check("a cache-only refusal survives both full and compact results",
+  /not supported/i.test(M.summaryLine({acted:false,actions:[{outcome:"cache-only-unsupported"}]}))
+  && /not supported/i.test(M.watchLine({state:"ok",relief:{acted:false,reason:unsupported}},true)));
+check("partial and unrelated errors do not claim every cache request was unsupported",
+  !/not supported/i.test(M.summaryLine({acted:false,actions:[
+    {outcome:"cache-only-unsupported"}, {outcome:"permission-denied"}]})));
+const unmeasured = { outcome: "accounting-unavailable-after-write" };
+const unread = M.summaryLine({acted:false,actions:[unmeasured]});
+const partial = M.summaryLine({acted:true,freed:1048576,actions:[unmeasured,{outcome:"ok"}]});
+check("missing post-write counters don't infer zero or a gain",
+  /could not be measured/.test(unread) && !/no memory reclaimed|freed|MB|GB/i.test(unread));
+check("partial observations report measured bytes and acknowledge the gap",
+  /freed 1.0 MB/.test(partial) && /could not be measured/.test(partial));
+check("denied requests get an actionable result without suggesting more privilege",
+  /permission denied/i.test(M.summaryLine({acted:false,actions:[{outcome:"denied"}]})));
+check("unreadable source is not presented as completed work",
+  /unavailable/i.test(M.summaryLine({acted:false,reason:"memory reading unavailable; refusing to reclaim"})));
+for (const state of ["critical","tight","stalling","trending"]) {
+  check("no false all-clear for " + state, !/nothing needed|comfortable/i.test(M.watchLine({state},true)));
+}
 const heldLine = M.watchLine({
   state: "critical",
   held_by: ["ollama", "hermes"],
@@ -231,10 +266,10 @@ check("trending is a warning", M.isWarning("trending") === true);
 
 console.log("\n== result summary ==");
 check("no-action result reads as nothing to do",
-  M.summaryLine({ acted: false }) === "Nothing to do — memory is comfortable");
+  M.summaryLine({ acted: false }) === "No memory reclaimed");
 check("action result reports freed and swapped",
   M.summaryLine({ acted: true, freed: 1073741824, swapped_out: 536870912 })
-    === "freed 1.00 GB · moved 512 MB to zram",
+    === "freed 1.00 GB · 512 MB swapped out",
   M.summaryLine({ acted: true, freed: 1073741824, swapped_out: 536870912 }));
 check("null result is safe", M.summaryLine(null) === "");
 check("empty action output is not a comfortable result", M.parseResult("") === null);

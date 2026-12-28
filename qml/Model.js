@@ -89,7 +89,7 @@ function memorySegments(snapshot) {
   return [
     { key: "apps", label: "Apps", bytes: parts.apps, tone: "apps" },
     { key: "cache", label: "Cache", bytes: parts.cache, tone: "cache" },
-    { key: "free", label: "Free", bytes: parts.free, tone: "free" }
+    { key: "free", label: "Unused", bytes: parts.free, tone: "free" }
   ].filter(function (s) { return s.bytes > 0; });
 }
 
@@ -99,7 +99,7 @@ function memoryPercentages(snapshot) {
   return [
     { key: "apps", label: "Apps", fraction: parts.apps / parts.total, tone: "apps" },
     { key: "cache", label: "Cache", fraction: parts.cache / parts.total, tone: "cache" },
-    { key: "free", label: "Free", fraction: parts.free / parts.total, tone: "free" }
+    { key: "free", label: "Unused", fraction: parts.free / parts.total, tone: "free" }
   ].filter(function (s) { return s.fraction > 0.001; });
 }
 
@@ -392,22 +392,38 @@ function parseJsonLine(line) {
   return parseSnapshot(text);
 }
 
+// Manual commands include action outcomes; the periodic snapshot only carries
+// the reason. Neither signal identifies which device the kernel actually used.
+function reclaimNotice(result) {
+  if (!result) return "";
+  var actions = Array.isArray(result.actions) ? result.actions : [];
+  if (actions.some(function (a) { return a && a.outcome === "accounting-unavailable-after-write"; })) {
+    return "The result of a reclaim request could not be measured.";
+  }
+  if (actions.length && actions.every(function (a) { return a && a.outcome === "denied"; })) {
+    return "Reclaim skipped: permission denied.";
+  }
+  if (result.reason === "memory reading unavailable; refusing to reclaim") return "Memory reading unavailable.";
+  if (result.skipped_anon === "no-zram-room") return "App-memory reclaim skipped: no eligible zram space.";
+  if (result.skipped_anon === "psi-full-thrash") return "App-memory reclaim skipped: the system is thrashing.";
+  var unsupported = actions.length > 0
+    && actions.every(function (a) { return a && a.outcome === "cache-only-unsupported"; });
+  if (!result.acted && (unsupported || result.reason === "Kernel rejected cache-only reclaim; no unrestricted retry was made")) {
+    return "Cache-only reclaim is not supported by this kernel.";
+  }
+  return "";
+}
+
 function summaryLine(result) {
   if (!result || typeof result !== "object" || Array.isArray(result)) return "";
-  if (result.skipped_anon === "no-zram-room" && !result.acted) {
-    return "App memory was not moved to disk swap";
-  }
-  if (result.skipped_anon === "psi-full-thrash" && !result.acted) {
-    return "Skipped swap — system is thrashing";
-  }
-  if (!result.acted) return "Nothing to do — memory is comfortable";
+  var note = reclaimNotice(result);
+  if (!result.acted) return note || "No memory reclaimed";
   var parts = [];
   var freed = safeNonNeg(result.freed);
   var swapped = safeNonNeg(result.swapped_out);
   if (freed > 0) parts.push("freed " + formatBytes(freed));
-  if (swapped > 0) parts.push("moved " + formatBytes(swapped) + " to zram");
-  if (result.skipped_anon === "no-zram-room") parts.push("app memory was not moved to disk swap");
-  if (result.skipped_anon === "psi-full-thrash") parts.push("skipped swap due to thrashing");
+  if (swapped > 0) parts.push(formatBytes(swapped) + " swapped out");
+  if (note) parts.push(note);
   if (parts.length === 0) parts.push("no change");
   return parts.join(" · ");
 }
@@ -463,7 +479,7 @@ function watchLine(snapshot, daemonUp, nowSeconds) {
     }
     return "Automatic protection is paused";
   }
-  if (!daemonUp) return "Automatic protection is paused";
+  if (!daemonUp) return "Automatic protection is not running";
   if (snapshot && (snapshot.state === "unknown" || snapshot.memory_reading_valid === false)) {
     return "Memory reading unavailable — cannot read /proc/meminfo";
   }
@@ -473,13 +489,13 @@ function watchLine(snapshot, daemonUp, nowSeconds) {
   if (held.length) {
     return "Memory is critically low. Protected apps are holding it: " + held.join(", ");
   }
-  var relief = snapshot && snapshot.relief;
-  if (relief && relief.skipped_anon === "no-zram-room") {
-    if (relief.acted) return "Dropped cache. App memory was not moved to disk swap.";
-    return "Memory is tight. App memory was not moved to disk swap.";
-  }
-  if (relief && relief.skipped_anon === "psi-full-thrash") {
-    return "Memory is stalling · skipped swap because the system is thrashing.";
+  var note = reclaimNotice(snapshot && snapshot.relief);
+  if (note) return note;
+  switch (snapshot && snapshot.state) {
+    case "critical": return "Available memory is critically low.";
+    case "tight": return "Available memory is low.";
+    case "stalling": return "Memory pressure is delaying work.";
+    case "trending": return "Available memory is falling.";
   }
   return "Watching automatically · nothing needed from you";
 }
@@ -547,7 +563,7 @@ function barTooltip(snapshot, nowSeconds) {
   }
   var pct = freePercentLabel(snapshot);
   var label = stateLabel(snapshot.state);
-  var tip = pct + " memory free — " + label;
+  var tip = pct + " memory available — " + label;
   var ps = parsePauseState(snapshot, nowSeconds);
   if (ps.paused) return tip + " · " + ps.label;
   var fc = forecastForSnapshot(snapshot);
