@@ -43,7 +43,7 @@ Panel {
   }
   readonly property var forecast: root.loaded
     ? Model.forecastForSnapshot(root.snap) : null
-  readonly property var sessionImpact: root.detailsOpen && root.loaded
+  readonly property var sessionImpact: root.loaded
     ? Model.sessionImpactRow(root.snap, root.liveNow) : null
 
   // Keep the everyday view cheap: don't build or sort process lists until asked.
@@ -78,6 +78,32 @@ Panel {
   readonly property string glyph: Model.stateGlyph(state)
   readonly property string percentText: loaded ? Model.freePercentLabel(snap) : "--"
   readonly property string barLabelText: loaded ? Model.barLabel(snap) : "--"
+  // Exact byte ratio drives the scale, not the rounded text. The validated
+  // snapshot must supply both bytes and percent; bad readings show no scale.
+  readonly property bool measurementReady: root.loaded && !Model.isUnknown(root.state)
+    && root.snap.memory_reading_valid !== false && root.percentText !== "--%"
+    && typeof root.snap.mem_available === "number" && isFinite(root.snap.mem_available)
+    && typeof root.snap.mem_total === "number" && isFinite(root.snap.mem_total)
+    && root.snap.mem_total > 0 && root.snap.mem_available >= 0
+    && root.snap.mem_available <= root.snap.mem_total
+    && typeof root.snap.free_percent === "number"
+    && Math.abs(root.snap.free_percent - 100 * root.snap.mem_available / root.snap.mem_total) <= 0.051
+  readonly property real availableRatio: root.measurementReady
+    ? root.snap.mem_available / root.snap.mem_total : 0
+  readonly property color meterColor: Model.isUrgent(root.state)
+    ? root.urgentColor : root.accentColor
+  readonly property color actionColor: Qt.rgba(root.accentColor.r, root.accentColor.g,
+                                               root.accentColor.b, 1)
+  readonly property color actionInk: {
+    // Choose whichever of black/white has higher WCAG contrast on the actual
+    // opaque theme accent. This also works for bright and dim user palettes.
+    var c = root.actionColor
+    var r = c.r <= 0.04045 ? c.r / 12.92 : Math.pow((c.r + 0.055) / 1.055, 2.4)
+    var g = c.g <= 0.04045 ? c.g / 12.92 : Math.pow((c.g + 0.055) / 1.055, 2.4)
+    var b = c.b <= 0.04045 ? c.b / 12.92 : Math.pow((c.b + 0.055) / 1.055, 2.4)
+    var luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return luminance >= 0.179 ? "#000000" : "#ffffff"
+  }
 
   // Free memory is the headline: the number the user actually cares about is
   // "how much room do I have", not "how much am I using".
@@ -195,54 +221,371 @@ Panel {
           width: parent.width
           spacing: Style.space(12)
 
-        // ---------------------------------------------------------- hero
-        PanelHero {
+        // ------------------------------------------ calibrated instrument
+        // One brand line, one live measurement, one exact scale. Secondary
+        // memory buckets and diagnostic data remain below the disclosure.
+        Item {
           width: parent.width
-          iconComponent: Component {
-            Text {
-              text: root.glyph
-              textFormat: Text.PlainText
-              color: root.stateColor
-              font.family: Style.font.family
-              font.pixelSize: Style.font.displayLarge
+          height: Math.max(brand.implicitHeight, daemonToggle.implicitHeight)
+
+          Text {
+            id: brand
+            anchors.left: parent.left
+            anchors.right: daemonToggle.left
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            text: "RAM KEEPER"
+            textFormat: Text.PlainText
+            color: root.foreground
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            font.letterSpacing: 1.8
+            font.weight: Font.DemiBold
+            elide: Text.ElideRight
+          }
+
+          PanelActionButton {
+            id: daemonToggle
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: "󰐥"
+            tooltipText: !root.actionsReady ? "Not connected"
+              : (root.daemonUp ? "Automatic protection is on" : "Automatic protection is off")
+            foreground: root.daemonUp ? root.foreground : root.urgentColor
+            hoverColor: root.daemonUp ? root.foreground : root.urgentColor
+            enabled: root.actionsReady && !root.ctlBusy
+            onClicked: {
+              if (!root.keeper) return
+              root.daemonUp ? root.keeper.stopDaemon() : root.keeper.startDaemon()
             }
           }
-          title: root.loaded
-            ? (Model.isUnknown(root.state)
-                ? "No memory reading"
-                : Model.stateLabel(root.state) + " · " + root.percentText + " available")
-            : "Measuring memory…"
-          meta: root.loaded ? Model.heroMeta(root.snap, root.liveNow) : ""
-          detail: root.busy ? "Reclaiming memory…"
-            : (root.keeper && root.keeper.lastResult !== "" ? root.keeper.lastResult : "")
-          trailingControl: Component {
-            PanelActionButton {
-              // U+F0425 (nf-md-power) — power toggle glyph in JetBrainsMono Nerd Font.
-              iconText: "󰐥"
-              tooltipText: !root.actionsReady ? "Not connected"
-                : (root.daemonUp ? "Automatic protection is on" : "Automatic protection is off")
-              foreground: root.daemonUp ? root.foreground : root.urgentColor
-              hoverColor: root.daemonUp ? root.foreground : root.urgentColor
-              enabled: root.actionsReady && !root.ctlBusy
-              onClicked: {
-                if (!root.keeper) return
-                root.daemonUp ? root.keeper.stopDaemon() : root.keeper.startDaemon()
+        }
+
+        Item {
+          width: parent.width
+          height: Math.max(readout.implicitHeight, stateInfo.implicitHeight)
+
+          Column {
+            id: readout
+            width: parent.width * 0.53
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 0
+
+            Text {
+              width: parent.width
+              text: root.measurementReady ? root.percentText : "—"
+              textFormat: Text.PlainText
+              color: root.measurementReady ? root.meterColor : root.foreground
+              font.family: Style.font.family
+              font.pixelSize: Math.max(Style.font.displayLarge, Style.font.body * 4.5)
+              font.weight: Font.DemiBold
+              fontSizeMode: Text.HorizontalFit
+              minimumPixelSize: Style.font.body
+            }
+            Text {
+              width: parent.width
+              text: "AVAILABLE RAM"
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              font.letterSpacing: 1.6
+              wrapMode: Text.WordWrap
+              font.weight: Font.DemiBold
+            }
+          }
+
+          Column {
+            id: stateInfo
+            anchors.left: readout.right
+            anchors.leftMargin: Style.space(10)
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(3)
+
+            Rectangle {
+              width: Math.min(parent.width, stateText.implicitWidth + Style.space(26))
+              height: stateText.implicitHeight + Style.space(8)
+              radius: Style.space(3)
+              color: Qt.rgba(root.meterColor.r, root.meterColor.g,
+                             root.meterColor.b, root.measurementReady ? 0.12 : 0.04)
+              border.width: 1
+              border.color: Qt.rgba(root.meterColor.r, root.meterColor.g, root.meterColor.b, 0.45)
+              visible: root.loaded
+              Row {
+                anchors.fill: parent
+                anchors.margins: Style.space(5)
+                spacing: Style.space(5)
+                Rectangle {
+                  width: Style.space(6)
+                  height: width
+                  radius: width / 2
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: root.measurementReady ? root.meterColor : root.foreground
+                }
+                Text {
+                  id: stateText
+                  width: Math.max(0, parent.width - Style.space(11))
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: !root.measurementReady ? "No reading"
+                    : ((!root.daemonUp || root.pausedOrSnoozed ? "Last reading · " : "")
+                      + Model.stateLabel(root.state))
+                  textFormat: Text.PlainText
+                  color: root.foreground
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.weight: Font.DemiBold
+                  wrapMode: Text.Wrap
+                }
+              }
+            }
+
+            Text {
+              width: parent.width
+              visible: root.measurementReady
+              text: Model.formatBytes(root.snap.mem_available)
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body * 1.5
+              font.weight: Font.DemiBold
+              wrapMode: Text.Wrap
+            }
+            Text {
+              width: parent.width
+              text: root.measurementReady
+                ? "of " + Model.formatBytes(root.snap.mem_total) + " total"
+                : (root.loaded ? "Measurement unavailable" : "Measuring memory…")
+              textFormat: Text.PlainText
+              color: root.foreground
+              opacity: 0.82
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+          }
+        }
+
+        // A calibrated 0–100% ruler with 5% minor marks and 25% major marks.
+        // None of its marks are risk limits; the engine does not currently
+        // expose its configured target, and we never fabricate one.
+        Item {
+          id: availableRuler
+          objectName: "availableRuler"
+          width: parent.width
+          height: scaleLabels.height + track.height + Style.space(19)
+          visible: root.measurementReady
+          Accessible.name: root.percentText + " of RAM available"
+
+          Rectangle {
+            id: track
+            objectName: "availableScaleTrack"
+            x: Style.space(5)
+            y: Style.space(2)
+            width: Math.max(0, parent.width - Style.space(10))
+            height: Style.space(18)
+            radius: Style.space(2)
+            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.09)
+            border.width: 1
+            border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.16)
+            clip: true
+
+            Rectangle {
+              objectName: "availableScaleFill"
+              width: parent.width * root.availableRatio
+              height: parent.height
+              radius: parent.radius
+              color: Qt.rgba(root.meterColor.r, root.meterColor.g, root.meterColor.b, 0.78)
+            }
+          }
+
+          // A precise hairline marker projects from the filled reserve.
+          Rectangle {
+            x: track.x + track.width * root.availableRatio - width / 2
+            y: 0
+            width: Style.space(2)
+            height: track.height + Style.space(6)
+            radius: 1
+            color: root.meterColor
+          }
+
+          // Ticks use positions, not widths with cumulative rounding.
+          Repeater {
+            model: 21
+            Rectangle {
+              required property int index
+              x: track.x + track.width * index / 20
+              y: track.y + track.height + Style.space(5)
+              width: 1
+              height: index % 5 === 0 ? Style.space(8) : Style.space(4)
+              color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b,
+                             index % 5 === 0 ? 0.7 : 0.30)
+            }
+          }
+
+          Item {
+            id: scaleLabels
+            y: track.y + track.height + Style.space(15)
+            width: parent.width
+            height: Style.font.caption * 1.25
+            Repeater {
+              model: 5
+              Text {
+                required property int index
+                x: Math.max(0, Math.min(parent.width - implicitWidth,
+                   track.x + track.width * index / 4 - implicitWidth / 2))
+                text: (index * 25) + "%"
+                textFormat: Text.PlainText
+                color: root.foreground
+                opacity: 0.80
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
               }
             }
           }
         }
 
-        PanelSeparator { width: parent.width; foreground: root.foreground }
+        // Preserve the exact pressure forecast/cause, including live horizon;
+        // neither an ordinary stopped daemon nor a failed reading hides it.
+        Text {
+          width: parent.width
+          visible: root.measurementReady && root.forecast && root.forecast.isWarning
+          text: root.forecast ? root.forecast.text : ""
+          textFormat: Text.PlainText
+          color: root.stateColor
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          wrapMode: Text.Wrap
+        }
+
+        Text {
+          width: parent.width
+          visible: root.busy || (root.actionsReady && !!root.keeper.lastResult)
+          text: root.busy ? "Reclaiming memory…" : (root.keeper ? root.keeper.lastResult : "")
+          textFormat: Text.PlainText
+          color: root.foreground
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          wrapMode: Text.Wrap
+        }
+
+        // The protection state and any error must stay outside the disclosure.
+        Text {
+          width: parent.width
+          visible: root.loaded
+          text: Model.watchLine(root.snap, root.daemonUp, root.liveNow)
+          textFormat: Text.PlainText
+          color: root.daemonUp ? root.foreground : root.urgentColor
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        Text {
+          width: parent.width
+          visible: root.actionsReady && !!root.keeper.lastError
+          text: root.keeper ? root.keeper.lastError : ""
+          textFormat: Text.PlainText
+          color: root.urgentColor
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
+        Text {
+          width: parent.width
+          visible: root.loaded && root.sessionImpact !== null && !!root.sessionImpact.lastLabel
+          text: root.sessionImpact && root.sessionImpact.lastLabel
+            ? "LAST INTERVENTION  /  " + root.sessionImpact.lastLabel : ""
+          textFormat: Text.PlainText
+          color: root.foreground
+          opacity: 0.85
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.Wrap
+        }
+
+        Row {
+          width: parent.width
+          spacing: Style.space(8)
+
+          Controls.Button {
+            id: relieveButton
+            objectName: "memoryPrimary"
+            width: (parent.width - Style.space(8)) * 0.60
+            implicitHeight: Style.space(40)
+            text: root.keeper && root.keeper.activeAction === "relieve" ? "Working…" : "Free memory now"
+            enabled: root.actionsReady && !root.busy
+            hoverEnabled: true
+            onClicked: if (root.keeper) root.keeper.relieve()
+            contentItem: Text {
+              text: relieveButton.text
+              textFormat: Text.PlainText
+              color: relieveButton.enabled ? root.actionInk : root.foreground
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              font.weight: Font.DemiBold
+              horizontalAlignment: Text.AlignHCenter
+              verticalAlignment: Text.AlignVCenter
+              elide: Text.ElideRight
+            }
+            background: Rectangle {
+              radius: Style.space(3)
+              color: relieveButton.enabled ? root.actionColor
+                : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
+              border.width: relieveButton.visualFocus ? 2 : 1
+              border.color: relieveButton.visualFocus || relieveButton.down || relieveButton.hovered
+                ? (relieveButton.enabled ? root.actionInk : root.foreground) : "transparent"
+            }
+          }
+
+          Controls.Button {
+            id: detailsButton
+            objectName: "memoryDetails"
+            width: parent.width - Style.space(8) - relieveButton.width
+            height: relieveButton.height
+            checkable: true
+            hoverEnabled: true
+            text: checked ? "Hide details" : "Show details"
+            Accessible.description: "Pressure, processes and manual controls. Shortcut: D."
+            onCheckedChanged: if (!checked) flickable.contentY = 0
+            Keys.onReturnPressed: toggle()
+            Keys.onEnterPressed: toggle()
+
+            contentItem: Text {
+              text: detailsButton.text
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              font.underline: true
+              horizontalAlignment: Text.AlignHCenter
+              verticalAlignment: Text.AlignVCenter
+              elide: Text.ElideRight
+            }
+            background: Rectangle {
+              radius: Style.space(3)
+              color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b,
+                             detailsButton.down ? 0.15 : detailsButton.hovered ? 0.08 : 0)
+              border.width: detailsButton.visualFocus ? 2 : 0
+              border.color: root.accentColor
+            }
+          }
+        }
+
+        PanelSeparator { width: parent.width; visible: root.detailsOpen; foreground: root.foreground }
 
         // ------------------------------------------------- what is using RAM
         PanelSectionHeader {
           width: parent.width
-          text: "MEMORY"
+          visible: root.detailsOpen
+          text: "MEMORY BREAKDOWN"
           foreground: root.foreground
         }
 
         Text {
-          visible: root.loaded && !Model.isUnknown(root.state)
+          visible: root.detailsOpen && root.loaded && !Model.isUnknown(root.state)
             && root.snap.memory_breakdown_valid === false
           width: parent.width
           text: "Memory breakdown unavailable"
@@ -255,7 +598,7 @@ Panel {
 
         // The strip uses physical buckets; unused is not the headline MemAvailable.
         Item {
-          visible: root.loaded && !Model.isUnknown(root.state)
+          visible: root.detailsOpen && root.loaded && !Model.isUnknown(root.state)
             && root.snap.memory_breakdown_valid !== false
           width: parent.width
           height: Style.space(14)
@@ -291,7 +634,7 @@ Panel {
 
         // Wrap the legend rather than clipping its final value on a narrow panel.
         Flow {
-          visible: root.loaded && !Model.isUnknown(root.state)
+          visible: root.detailsOpen && root.loaded && !Model.isUnknown(root.state)
             && root.snap.memory_breakdown_valid !== false
           width: parent.width
           spacing: Style.space(12)
@@ -323,77 +666,6 @@ Panel {
                 font.pixelSize: Style.font.bodySmall
                 anchors.verticalCenter: parent.verticalCenter
               }
-            }
-          }
-        }
-
-        // The protection state and any error must stay outside the disclosure.
-        Text {
-          width: parent.width
-          visible: root.loaded
-          text: Model.watchLine(root.snap, root.daemonUp, root.liveNow)
-          textFormat: Text.PlainText
-          color: root.daemonUp ? root.foreground : root.urgentColor
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
-        }
-
-        Text {
-          width: parent.width
-          visible: root.actionsReady && !!root.keeper.lastError
-          text: root.keeper ? root.keeper.lastError : ""
-          textFormat: Text.PlainText
-          color: root.urgentColor
-          font.family: Style.font.family
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
-        }
-
-        Row {
-          width: parent.width
-          spacing: Style.space(8)
-
-          Button {
-            id: relieveButton
-            width: (parent.width - Style.space(8)) / 2
-            text: root.keeper && root.keeper.activeAction === "relieve" ? "Working…" : "Free memory now"
-            enabled: root.actionsReady && !root.busy
-            foreground: root.foreground
-            accent: root.accentColor
-            onClicked: if (root.keeper) root.keeper.relieve()
-          }
-
-          Controls.Button {
-            id: detailsButton
-            objectName: "memoryDetails"
-            width: (parent.width - Style.space(8)) / 2
-            height: relieveButton.height
-            checkable: true
-            hoverEnabled: true
-            text: checked ? "Hide details" : "Show details"
-            Accessible.description: "Pressure, processes and manual controls. Shortcut: D."
-            onCheckedChanged: if (!checked) flickable.contentY = 0
-            Keys.onReturnPressed: toggle()
-            Keys.onEnterPressed: toggle()
-
-            contentItem: Text {
-              text: detailsButton.text
-              textFormat: Text.PlainText
-              color: root.foreground
-              font.family: Style.font.family
-              font.pixelSize: Style.font.bodySmall
-              horizontalAlignment: Text.AlignHCenter
-              verticalAlignment: Text.AlignVCenter
-              elide: Text.ElideRight
-            }
-            background: Rectangle {
-              radius: Style.cornerRadius
-              color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b,
-                             detailsButton.down ? 0.15 : detailsButton.hovered ? 0.08 : 0)
-              border.width: detailsButton.visualFocus ? 2 : 1
-              border.color: detailsButton.visualFocus ? root.accentColor
-                : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.35)
             }
           }
         }
@@ -801,7 +1073,7 @@ Panel {
 
           Text {
             width: parent.width
-            text: root.sessionImpact ? root.sessionImpact.text : ""
+            text: root.sessionImpact ? root.sessionImpact.summary : ""
             textFormat: Text.PlainText
             color: Qt.darker(root.foreground, 1.35)
             font.family: Style.font.family

@@ -235,11 +235,13 @@ only writes `memory.reclaim` inside cgroups it already owns.
 Click the bar widget (or `omarchy-shell io.github.igorbnp.ram-keeper toggle`). It shows:
 
 - **Headline** — health and available memory, with the state as the first word.
-- **Memory bar** — one strip split into Apps / Cache / Unused, because reading
-  proportions off one bar is faster than reading three numbers. The split sums
-  exactly to `MemTotal`; if the cache breakdown is unavailable, the panel says
-  so instead of inventing a split. `Available` includes the cache the kernel
-  can reclaim; `Unused` is the physical free-memory segment.
+- **Capacity ruler** — a single calibrated 0–100% display of available RAM,
+  with numerical headroom and status. The physical breakdown (Apps / Cache /
+  Unused) lives under Show details; it sums to `MemTotal`, or reports unavailable
+  if the underlying reading is absent. `Available` includes cache the kernel
+  may reclaim; `Unused` is the physical free-memory segment.
+- **Last intervention** — a measured aggregate and relative time when a record
+  exists, never a fabricated event or an attribution to an individual app.
 - **Free memory now** — act once, on demand.
 - **Show details** (or `D` while the panel is focused) — pressure, swap, app
   protections, pause/snooze and **Drop cache**. The everyday view does not need

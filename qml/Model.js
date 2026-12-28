@@ -685,6 +685,8 @@ function sessionImpactRow(snapshot, nowSeconds) {
 
   return {
     text: parts.join(" · ") + (lastLabel ? " · " + lastLabel : ""),
+    summary: parts.join(" · "),
+    lastLabel: lastLabel,
     bytesSaved: freed,
     actions: actions
   };

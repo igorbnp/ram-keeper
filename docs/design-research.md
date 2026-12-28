@@ -106,3 +106,20 @@ All tests use isolated inputs/stubs/read-only queries. The final native release
 still requires Omarchy/Wayland, actual cgroup/zram pressure and performance
 acceptance on an appropriate machine. Stop expanding this patch after the
 confirmed counterexamples and independent retests, not after a claim of zero bugs.
+
+### Visual direction chosen in this iteration
+
+The refined single-ruler layout preserves the selected economical overview,
+with a larger available-memory readout, calibrated ticks and a restrained
+accent-driven primary action. Physical-free versus available memory remain
+separate, and advanced controls stay under disclosure. No synthetic history
+or threshold is displayed. Other tested explorations (digital memory-cell
+map and editorial atlas) remain independent alternatives, not extra runtime
+controls.
+
+Verified Qt with an isolated host: dark/light, compact/expanded and 270 px
+variants; contrast of the primary control text measured 9.86:1 on the dark
+fixture and 7.49:1 on the light fixture. Actual integration tree rendered
+424×315 and 270×341 screenshots, with 19 public input/visibility checks and
+no Qt warnings. Node model/Service 238 checks, unknown UI 30, QML structure 37.
+Native shell keyboard traversal and real Omarchy remain unmeasured.

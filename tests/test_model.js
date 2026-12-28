@@ -489,6 +489,11 @@ check("sessionImpactRow formats totals and age without attributing a pass to one
   impact !== null && /Saved 1\.46 GB/.test(impact.text) && /6 actions/.test(impact.text)
   && /210 MB reclaimed 3 min ago/.test(impact.text) && !/Chromium/.test(impact.text),
   impact && impact.text);
+check("last intervention and session summary remain separate",
+  impact.summary.includes("Saved") && impact.lastLabel.includes("reclaimed ")
+  && !impact.summary.includes("reclaimed ") && !impact.lastLabel.includes("("));
+check("no last intervention is invented without a timestamp",
+  M.sessionImpactRow({session_stats: { actions: 1, bytes_freed: 32 }}, 1800000000).lastLabel === "");
 
 const thrashVictim = M.reclaimableGroups({
   anon_reclaim_budget_bytes: 500 * MB, groups: [{ name: "app-heavy.scope", label: "Heavy", current: 600 * MB,
