@@ -214,7 +214,7 @@ CGROUP_ROOT="${RAM_KEEPER_CGROUP_ROOT:-/sys/fs/cgroup}"
 [[ -d "$CGROUP_ROOT" ]] || die "$CGROUP_ROOT missing — this needs cgroup v2"
 
 # cgroup v2 unified hierarchy, not a v1 hybrid.
-stat -fc %T "$CGROUP_ROOT" 2>/dev/null | grep -q cgroup2fs \
+grep -q cgroup2fs < <(stat -fc %T "$CGROUP_ROOT" 2>/dev/null) \
   || die "cgroup v2 is required (found: $(stat -fc %T "$CGROUP_ROOT" 2>/dev/null))"
 
 PYTHON=""
@@ -357,8 +357,8 @@ if systemctl --user is-active --quiet ram-keeper.service; then
   # that no longer exists also ends up "activating" forever under Restart=always,
   # so verify the process is actually running THIS file.
   running="$(systemctl --user show ram-keeper.service -p ExecMainStartTimestamp --value 2>/dev/null)"
-  if [[ -n "$running" ]] && systemctl --user show ram-keeper.service \
-       -p NRestarts --value 2>/dev/null | grep -qv "^0$"; then
+  if [[ -n "$running" ]] && grep -qv "^0$" < <(systemctl --user show ram-keeper.service \
+       -p NRestarts --value 2>/dev/null); then
     warn "daemon is restarting repeatedly; check: journalctl --user -u ram-keeper -n 30"
   fi
   ok "ram-keeper.service is running"

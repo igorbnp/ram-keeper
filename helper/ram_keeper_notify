@@ -725,7 +725,7 @@ pid_is_this_script() {
   local pid="$1"
   [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 1
   [[ -r "/proc/$pid/cmdline" ]] || return 1
-  tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'ram_keeper_notify'
+  grep -q 'ram_keeper_notify' < <(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)
 }
 
 cleanup_notifier() {
