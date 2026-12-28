@@ -2422,10 +2422,20 @@ class Steward:
         pause_path = state_dir() / "pause.json"
         marker_path = state_dir() / "paused-by-user"
         raw, err = _read_regular_bytes(pause_path, max_bytes=64 * 1024)
-        if raw is None or err is not None:
+        if err == "missing":
             self._paused = False
             self._paused_until = None
             self._seen_pause_mtime = None
+            return
+        if raw is None or err is not None:
+            # Pause file could not be proven absent or read safely; fail closed
+            # to match _peek_paused() and block automatic reclaim.
+            self._paused = True
+            self._paused_until = None
+            try:
+                self._seen_pause_mtime = pause_path.stat().st_mtime
+            except OSError:
+                self._seen_pause_mtime = None
             return
         try:
             st_mtime = pause_path.stat().st_mtime

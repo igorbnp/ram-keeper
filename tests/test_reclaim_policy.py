@@ -662,6 +662,24 @@ def test_new_pause_during_sampling_blocks_the_first_automatic_reclaim(monkeypatc
     assert not st.reclaim_from.asks
 
 
+def test_oversized_pause_file_fails_closed_in_both_preview_and_execution(monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    rk.pause_daemon()
+    (rk.state_dir() / "pause.json").write_bytes(b" " * 65537)
+    st = steward_with(max_reclaim_per_pass=256 * MB)
+    st.reclaim_from = Recorder()
+    g = make_group("app-a.scope", 1024 * MB, anon=400 * MB, reclaimable=256 * MB)
+    snap = make_snapshot([g])
+    preview = st.relieve(snap, preview=[])
+    result = st.relieve(snap)
+    assert rk._peek_paused() is True
+    assert st._paused is True
+    assert preview["reason"] == "paused"
+    assert result["reason"] == "paused"
+    assert not result["acted"]
+    assert not st.reclaim_from.asks
+
+
 def test_new_pause_between_requests_stops_auto_pass_but_explicit_manual_still_works(monkeypatch):
     monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
     st = steward_with(max_reclaim_per_pass=256 * MB, max_victim_fraction=5)

@@ -735,7 +735,9 @@ cleanup_notifier() {
     [[ -n "${p:-}" ]] && _kill_tree "$p"
   done
   for p in "${SUP_PIDS[@]:-}"; do
-    [[ -n "${p:-}" ]] && wait "$p" 2>/dev/null || true
+    if [[ -n "${p:-}" ]]; then
+      wait "$p" 2>/dev/null || true
+    fi
   done
   if [[ -n "$RATE_RUNTIME_DIR" ]]; then
     rm -f "$RATE_FILE" "$RATE_LOCK" 2>/dev/null || true
