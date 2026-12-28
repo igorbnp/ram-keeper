@@ -670,7 +670,9 @@ def test_oversized_pause_file_fails_closed_in_both_preview_and_execution(monkeyp
     st.reclaim_from = Recorder()
     g = make_group("app-a.scope", 1024 * MB, anon=400 * MB, reclaimable=256 * MB)
     snap = make_snapshot([g])
-    preview = st.relieve(snap, preview=[])
+    rk.set_observe_only(True)
+    preview = st.relieve(snap)
+    rk.set_observe_only(False)
     result = st.relieve(snap)
     assert rk._peek_paused() is True
     assert st._paused is True
