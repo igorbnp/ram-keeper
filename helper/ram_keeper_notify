@@ -7,10 +7,9 @@
 # human clicks to hear about it.
 #
 # Three kinds of moment earn a toast:
-#   1. The daemon itself failed — the important one. If ram-keeper dies
-#      silently, the user believes they are protected and are not.
-#   2. systemd-oomd actually killed something. RAM Keeper's whole purpose is
-#      to make that never happen, so its occurrence is a real report.
+#   1. The daemon stopped — monitoring or configured reclamation is unavailable.
+#   2. The system reported OOM selection/termination, whether RAM Keeper is
+#      actively reclaiming or observing only.
 #   3. Memory went critical and stayed there.
 #
 # What is deliberately NOT here: a periodic "memory is at 42%" report. That is
@@ -316,7 +315,7 @@ watch_daemon() {
       inactive_polls=0
     else
       inactive_polls=$(( inactive_polls + 1 ))
-      # Also notify when protection never started, after one grace poll.
+      # Also notify when the service never started, after one grace poll.
       # Once notified (was_alive=0), do not nag while it remains inactive.
       if [[ "$was_alive" == "1" || ( -z "$was_alive" && "$inactive_polls" -ge 2 ) ]]; then
       log_event "daemon-down"
@@ -324,8 +323,8 @@ watch_daemon() {
         was_alive=0
       else
         send critical "$ALERT_GLYPH" \
-          "RAM protection stopped" \
-          "ram-keeper is not running. Click to restart it." \
+          "RAM Keeper service stopped" \
+          "ram-keeper is not running. Click to restart using saved settings." \
           'systemctl --user restart ram-keeper.service; omarchy-shell io.github.igorbnp.ram-keeper refresh'
         rc=$?
         if (( rc == 0 )); then
@@ -344,40 +343,18 @@ watch_daemon() {
 # 2. A process was actually killed for using too much memory
 # ---------------------------------------------------------------------------
 _oom_state_context() {
-  [[ -f "$STATE_DIR/state.json" && ! -p "$STATE_DIR/state.json" && -n "$PYTHON3" ]] || return 0
-  "$PYTHON3" -c '
-import json, math, os, stat, sys
-MAX_BYTES = 1048576
-try:
-    p = sys.argv[1]
-    st = os.lstat(p)
-    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_BYTES:
-        raise SystemExit(0)
-    with open(p, encoding="utf-8") as fh:
-        d = json.loads(fh.read(MAX_BYTES + 1))
-except Exception:
-    raise SystemExit(0)
-if not isinstance(d, dict):
-    raise SystemExit(0)
-fc = d.get("forecast") if isinstance(d.get("forecast"), dict) else {}
-culprit = fc.get("culprit", "")
-relief = d.get("relief") if isinstance(d.get("relief"), dict) else {}
-stats = d.get("session_stats") if isinstance(d.get("session_stats"), dict) else {}
-freed = 0
-for cand in (relief.get("freed"), relief.get("freed_bytes"), stats.get("last_relief_bytes")):
-    if isinstance(cand, (int, float)) and not isinstance(cand, bool) and math.isfinite(cand) and cand > 0:
-        freed = int(cand)
-        break
-parts = []
-if isinstance(culprit, str) and culprit:
-    clean = "".join(c for c in culprit if c.isalnum() or c in "._@- ").strip()[:48]
-    if clean:
-        parts.append("culprit=" + clean)
-if freed >= 1048576:
-    parts.append(f"last_reclaimed={freed // 1048576}MB")
-if parts:
-    print(", ".join(parts))
-' "$STATE_DIR/state.json" 2>/dev/null || true
+  local fields state free acted skipped held culprit freed_mb mode
+  fields="$(read_snapshot_fields "$STATE_DIR/state.json")" || return 0
+  [[ -n "$fields" ]] || return 0
+  IFS=$'\t' read -r state free acted skipped held culprit freed_mb mode <<<"$fields"
+  # Only a fresh, coherent current pass can make a reclaim claim. A session
+  # counter may refer to work done long before observation mode was enabled.
+  local context="mode=$mode"
+  [[ "$culprit" != "-" ]] && context="$context, culprit=$culprit"
+  if [[ "$mode" == "active" && "$freed_mb" != "-" ]]; then
+    context="$context, last_reclaimed=${freed_mb}MB"
+  fi
+  printf '%s\n' "$context"
 }
 
 _handle_oom_line() {
@@ -429,7 +406,7 @@ _handle_oom_line() {
     prompt_text="systemd-oomd just killed a process on this machine for using too much memory. Use the ram-memory-diagnosis skill to work out what happened and what to change."
   fi
   if [[ -n "$ctx" ]]; then
-    prompt_text="$prompt_text Measured context: $ctx."
+    prompt_text="$prompt_text Snapshot context: $ctx."
   fi
 
   send critical "$ALERT_GLYPH" "$title" "$body" "$(agent_action "$prompt_text")"
@@ -506,7 +483,7 @@ for raw in sys.stdin:
 # 3. Memory critical and staying there
 # ---------------------------------------------------------------------------
 
-# Read state.json safely (regular file <= 1 MiB, non-FIFO) and print 7
+# Read state.json safely (regular file <= 1 MiB, non-FIFO) and print 8
 # tab-separated fields in a single Python invocation (halving periodic spawns).
 # Rejects stale snapshots when checked_at is present and outside the live window,
 # and sanitizes every field (including state) so tabs/newlines cannot shift cols.
@@ -526,16 +503,82 @@ except Exception:
     raise SystemExit(1)
 if not isinstance(d, dict):
     raise SystemExit(1)
+now = time.time()
+raw_idle = d.get("interval_idle")
+
+def finite_num(val):
+    try:
+        return type(val) in (int, float) and math.isfinite(val)
+    except OverflowError:
+        return False
+
+idle = min(3600.0, float(raw_idle)) if finite_num(raw_idle) and raw_idle > 0 else 20.0
+max_age = max(180.0, idle * 3.0)
+cb = d.get("checked_at")
 if "checked_at" in d:
-    cb = d.get("checked_at")
-    if isinstance(cb, bool) or not isinstance(cb, (int, float)) or not math.isfinite(cb) or cb <= 0:
+    if not finite_num(cb) or cb <= 0:
         raise SystemExit(1)
-    raw_idle = d.get("interval_idle")
-    idle = float(raw_idle) if isinstance(raw_idle, (int, float)) and not isinstance(raw_idle, bool) and math.isfinite(raw_idle) and raw_idle > 0 else 20.0
-    max_age = max(180.0, idle * 3.0)
-    age = time.time() - cb
+    age = now - cb
     if age > max_age or age < -60.0:
         raise SystemExit(1)
+
+# A legacy/malformed/stale/mismatching mode is unknown, not active. Both the
+# measured snapshot and its decision must be fresh. Even observation relief
+# is suppressed if it contradicts the zero-work contract.
+decision = d.get("decision") if isinstance(d.get("decision"), dict) else {}
+observed = d.get("observe_only")
+decided_at = decision.get("checked_at")
+mode = "unknown"
+if (type(observed) is bool and finite_num(cb) and finite_num(decided_at)
+        and cb > 0 and decided_at > 0 and -5 <= now - cb <= max_age
+        and -5 <= now - decided_at <= max_age
+        and decision.get("mode") == ("observe" if observed else "active")):
+    mode = "observe" if observed else "active"
+    # A mode toggle updates the config without publishing a counterfeit
+    # daemon heartbeat. If settings changed after this decision, suppress
+    # its reclaim claims until the daemon publishes its next real reading.
+    # Metadata only: do not read private config content or launch the helper.
+    cfg = os.environ.get("RAM_KEEPER_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "ram-keeper", "config.json")
+    cutoff = min(cb, decided_at)
+    def metadata_newer(*entries):
+        return any(max(st.st_mtime, st.st_ctime) > cutoff for st in entries)
+    try:
+        cfg_entry = os.lstat(cfg)
+    except FileNotFoundError:
+        # Missing config normally means defaults. If its directory changed
+        # after the decision, deletion/replacement is not ruled out.
+        try:
+            parent = os.stat(os.path.dirname(cfg) or ".")
+            if metadata_newer(parent):
+                mode = "unknown"
+        except FileNotFoundError:
+            pass
+        except OSError:
+            mode = "unknown"
+    except OSError:
+        mode = "unknown"
+    else:
+        try:
+            cfg_target = os.stat(cfg)
+            if not stat.S_ISREG(cfg_target.st_mode) or metadata_newer(cfg_entry, cfg_target):
+                mode = "unknown"
+        except OSError:
+            mode = "unknown"
+    # The durable observe-only latch is an independent veto. Any presence
+    # (even a nonregular marker) or inability to verify absence blocks active
+    # claims. Do not use the state directory timestamp: normal snapshot
+    # publication changes it after every decision.
+    latch = os.path.join(os.path.dirname(p), "observe-only")
+    try:
+        latch_entry = os.lstat(latch)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        mode = "unknown"
+    else:
+        if mode == "active" or metadata_newer(latch_entry):
+            mode = "unknown"
+
 free = d.get("free_percent")
 if isinstance(free, bool) or not isinstance(free, (int, float)) or not math.isfinite(free) or free < 0 or free > 100:
     raise SystemExit(1)
@@ -544,7 +587,13 @@ if "memory_reading_valid" in d and d.get("memory_reading_valid") is not True:
 raw_state = d.get("state")
 state_s = raw_state if isinstance(raw_state, str) and raw_state in ("ok", "tight", "stalling", "trending", "critical", "unknown") else "unknown"
 relief = d.get("relief") if isinstance(d.get("relief"), dict) else {}
-acted = relief.get("acted")
+if mode == "observe":
+    if (("acted" in relief and relief.get("acted") is not False)
+            or any(key in relief and (type(relief[key]) is not int or relief[key] != 0)
+                   for key in ("freed", "freed_bytes", "swapped_out"))
+            or ("actions" in relief and relief.get("actions") != [])):
+        mode = "unknown"
+acted = relief.get("acted") if mode == "active" else None
 acted_s = "yes" if acted is True else "no" if acted is False else ""
 skipped = relief.get("skipped_anon") if isinstance(relief.get("skipped_anon"), str) else ""
 skipped = "".join(ch for ch in skipped if ch.isalnum() or ch in "-_")[:40]
@@ -566,7 +615,7 @@ if acted is True:
             freed_b = int(cand)
             break
 freed_mb = str(freed_b // 1048576) if freed_b >= 1048576 else ""
-cols = [state_s, str(free), acted_s, skipped, ", ".join(names[:8]), culprit, freed_mb]
+cols = [state_s, str(free), acted_s, skipped, ", ".join(names[:8]), culprit, freed_mb, mode]
 print("\t".join(c if c else "-" for c in cols))' "$path" 2>/dev/null
 }
 
@@ -575,12 +624,12 @@ watch_pressure() {
   while true; do
     [[ -f "$STATE_DIR/state.json" && ! -p "$STATE_DIR/state.json" ]] || { sleep "$PRESSURE_POLL"; continue; }
 
-    local state free fields acted skipped held culprit freed_mb body prompt_ctx rc=0
+    local state free fields acted skipped held culprit freed_mb mode body prompt_ctx rc=0
     if ! fields="$(read_snapshot_fields "$STATE_DIR/state.json")" || [[ -z "$fields" ]]; then
       sleep "$PRESSURE_POLL"
       continue
     fi
-    IFS=$'\t' read -r state free acted skipped held culprit freed_mb <<<"$fields"
+    IFS=$'\t' read -r state free acted skipped held culprit freed_mb mode <<<"$fields"
     [[ "$acted" == "-" ]] && acted=""
     [[ "$skipped" == "-" ]] && skipped=""
     [[ "$held" == "-" ]] && held=""
@@ -592,7 +641,11 @@ watch_pressure() {
         last_state="$state"
       else
         log_event "pressure-critical"
-        if [[ -n "$held" ]]; then
+        if [[ "$mode" == "observe" ]]; then
+          body="Only ${free}% free. Observation only in the last snapshot; no reclaim was reported. Click to diagnose."
+        elif [[ "$mode" != "active" ]]; then
+          body="Only ${free}% free. Reclaim mode not confirmed; this is a pressure alert only. Click to diagnose."
+        elif [[ -n "$held" ]]; then
           body="Only ${free}% free. Protected apps are holding the memory: ${held}."
         elif [[ "$acted" == "yes" && -n "$freed_mb" ]]; then
           body="Only ${free}% free. Last reclaim pass reported ${freed_mb} MB freed. Click if the machine feels slow."
@@ -609,6 +662,11 @@ watch_pressure() {
           body="$body Biggest grower: $culprit."
         fi
         prompt_ctx="RAM Keeper reported critical memory pressure: only ${free}% of RAM free."
+        case "$mode" in
+          observe) prompt_ctx="$prompt_ctx Previous snapshot reports observation mode; no actual reclaim is reported." ;;
+          active) prompt_ctx="$prompt_ctx Previous snapshot reports active mode." ;;
+          *) prompt_ctx="$prompt_ctx Reclaim mode is unconfirmed." ;;
+        esac
         [[ -n "$culprit" ]] && prompt_ctx="$prompt_ctx Fastest-growing group: $culprit."
         [[ -n "$freed_mb" ]] && prompt_ctx="$prompt_ctx Last pass reclaimed ${freed_mb} MB."
         send critical "$ALERT_GLYPH" \

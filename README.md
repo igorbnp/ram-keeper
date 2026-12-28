@@ -265,6 +265,14 @@ Right-click the bar widget to toggle the percentage on and off. See
 [design research](docs/design-research.md) for the comparative study and
 criteria for live validation.
 
+## Observation mode
+
+Inspect the existing policy without requesting reclaim. An explicit observation
+setting persists across restarts, and even manual actions are previews while
+that mode is enabled. Use `--plan` for a read-only, one-shot decision in either
+mode. See [observation-mode contract and commands](docs/observation-mode.md) for
+what is and is not measured.
+
 ## Verify it's working
 
 ```bash

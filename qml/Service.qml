@@ -65,6 +65,21 @@ Item {
   property bool busy: false
   property string activeAction: ""
   property string lastResult: ""
+  // Observation is confirmed by a monotonically newer daemon snapshot, not
+  // by changing a local checkbox or receiving a successful config write.
+  property string observationMode: "unknown"
+  property double observationHeartbeat: 0
+  // Includes rejected future frames: a replay must not acquire legitimacy
+  // merely because the wall clock has since caught up with its timestamp.
+  property double observationSeenStamp: 0
+  property bool observationPending: false
+  property bool observationExpected: false
+  property bool observationCommandConfirmed: false
+  property double observationFloor: 0
+  property var pendingActionResult: null
+  property bool actionOutputDone: false
+  property var actionExitCode: null
+  property var previewDecision: null
 
   // Whether automatic protection is actively watching.
   property bool daemonUp: false
@@ -126,6 +141,7 @@ Item {
     root.snapshot = parsed
     root.loaded = true
     var nowSec = Date.now() / 1000
+    root._applyObservationSnapshot(parsed, nowSec)
     // checked_at is the daemon's own clock at the moment it measured, so a
     // stale file shows a stale timestamp no matter when we read it.
     var priorHeartbeatMax = root.maxObservedHeartbeat || 0
@@ -159,6 +175,50 @@ Item {
     root.considerVersionRestart()
   }
 
+  function _applyObservationSnapshot(parsed, nowSec) {
+    var stamp = parsed.checked_at
+    if (typeof stamp !== "number" || !isFinite(stamp) || stamp <= 0
+        || stamp <= root.observationSeenStamp) return
+    root.observationSeenStamp = stamp
+    if (stamp > nowSec + 0.001) {
+      if (!root.observationPending) root.observationMode = "unknown"
+      return
+    }
+    var mode = Model.confirmedObservationMode(parsed, root.diskVersion)
+    if (mode !== "unknown" && parsed.decision.checked_at > nowSec + 0.001) mode = "unknown"
+    if (root.previewDecision && mode !== root.observationMode) root.previewDecision = null
+    if (!root.observationPending) {
+      // A stale pre-command read may not re-enable active reclaim after failure
+      // or timeout. A newer incompatible frame resolves to unknown.
+      if (stamp > root.observationFloor) {
+        root.observationMode = mode
+        if (mode !== "unknown") root.observationHeartbeat = stamp
+      }
+      return
+    }
+    if (!root.observationCommandConfirmed || stamp <= root.observationFloor) return
+    var expectedMode = root.observationExpected ? "observe" : "active"
+    if (mode !== expectedMode || parsed.decision.checked_at <= root.observationFloor) return
+    root.observationHeartbeat = stamp
+    root.observationMode = mode
+    root.observationPending = false
+    root.observationCommandConfirmed = false
+    observationConfirmTimer.stop()
+    // The persistent observation label itself confirms entry; avoid adding
+    // a second, redundant transient message on the compact panel.
+    root.lastResult = mode === "observe" ? "" : "Automatic reclaim enabled"
+    root.lastError = ""
+    actionDoneTimer.restart()
+  }
+
+  function _expireObservation() {
+    root.observationPending = false
+    root.observationCommandConfirmed = false
+    root.observationMode = "unknown"
+    root.lastError = "Mode was not confirmed by a fresh daemon reading"
+    root.refresh()
+  }
+
   // The daemon publishes the version it loaded at start. This file is the
   // version on disk now. They differ after `omarchy plugin update` until the
   // unit is restarted. One restart per shell start: the flag is not cleared.
@@ -170,9 +230,9 @@ Item {
     if (versionPattern.test(running) && versionPattern.test(root.diskVersion) && running !== root.diskVersion
         && root.pauseKnown && root.startupPauseGuard <= 0 && !root.pausedByUser && !root.snoozed
         && !root.daemonCtlBusy && root.queuedCtl === null
-        && !root.versionRestarted) {
+        && !root.observationPending && !root.versionRestarted) {
       root.versionRestarted = true
-      root.lastError = "Restarting protection so it matches this version"
+      root.lastError = "Restarting RAM Keeper to match this version"
       if (!versionRestart.running) {
         versionRestart.command = ["systemctl", "--user", "restart", root.unitName]
         versionRestart.running = true
@@ -198,6 +258,8 @@ Item {
     if (!parsed || typeof parsed.version !== "string"
         || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(parsed.version)) return
     root.diskVersion = parsed.version
+    if (!root.observationPending && (!root.snapshot || root.snapshot.version !== root.diskVersion))
+      root.observationMode = "unknown"
     root.considerVersionRestart()
   }
 
@@ -205,13 +267,47 @@ Item {
   // Manual actions
   // ---------------------------------------------------------------------
 
-  function relieve() {
-    if (root.busy) return
+  function _startAction(action, args) {
+    if (root.busy || root.observationPending || actionProc.running) return
     root.busy = true
-    root.activeAction = "relieve"
+    root.activeAction = action
     root.lastError = ""
-    actionProc.command = [root.pythonBin, root.helperPath, "--relieve"]
+    root.lastResult = ""
+    root.pendingActionResult = null
+    root.actionOutputDone = false
+    root.actionExitCode = null
+    root.previewDecision = null
+    actionDoneTimer.stop()
+    actionFinalizeTimer.stop()
+    actionProc.command = [root.pythonBin, root.helperPath].concat(args)
     actionProc.running = true
+  }
+
+  function relieve() {
+    // A stale observation/unknown label may never send a write-capable
+    // command. The helper still checks persisted mode beneath its own lock.
+    if (root.observationMode !== "active" || !root.daemonUp) {
+      root.preview(false)
+      return
+    }
+    root._startAction("relieve", ["--relieve"])
+  }
+
+  function preview(cacheOnly) {
+    root._startAction(cacheOnly === true ? "preview-cache" : "preview",
+      ["--plan", cacheOnly === true ? "--sweep-cache" : "--relieve"])
+  }
+
+  function setObservationMode(enable) {
+    if (typeof enable !== "boolean" || root.busy || root.observationPending
+        || actionProc.running || root.daemonCtlBusy || !root.daemonUp
+        || root.observationMode === "unknown"
+        || (root.observationMode === "observe") === enable) return
+    root._startAction("observation-mode", ["--observe-only", enable ? "on" : "off"])
+    root.observationExpected = enable
+    root.observationPending = true
+    root.observationCommandConfirmed = false
+    root.observationMode = "unknown"
   }
 
   property string listVerb: "release"
@@ -233,12 +329,11 @@ Item {
   }
 
   function sweep() {
-    if (root.busy) return
-    root.busy = true
-    root.activeAction = "sweep"
-    root.lastError = ""
-    actionProc.command = [root.pythonBin, root.helperPath, "--sweep-cache"]
-    actionProc.running = true
+    if (root.observationMode !== "active" || !root.daemonUp) {
+      root.preview(true)
+      return
+    }
+    root._startAction("sweep", ["--sweep-cache"])
   }
 
   // ---------------------------------------------------------------------
@@ -456,34 +551,104 @@ Item {
     }
   }
 
+  function _collectAction(raw) {
+    if (root.activeAction === "") return
+    root.pendingActionResult = Model.parseResult(raw)
+    root.actionOutputDone = true
+    root._maybeFinishAction()
+  }
+
+  function _recordActionExit(exitCode) {
+    if (root.activeAction === "") return
+    root.actionExitCode = exitCode
+    // Collectors and process exit are independent notifications. Do not
+    // interpret successful exit without the JSON that proves the result.
+    root._maybeFinishAction()
+    if (root.actionExitCode !== null) actionFinalizeTimer.restart()
+  }
+
+  function _maybeFinishAction() {
+    if (root.actionExitCode === null || !root.actionOutputDone) return
+    root._finishAction(root.actionExitCode)
+  }
+
+  function _finishAction(exitCode) {
+    var action = root.activeAction
+    if (action === "") return
+    var parsed = root.pendingActionResult
+    root.pendingActionResult = null
+    root.actionExitCode = null
+    root.actionOutputDone = false
+    actionFinalizeTimer.stop()
+    root.busy = false
+    root.activeAction = ""
+    if (action === "observation-mode") {
+      root.observationFloor = Math.max(Date.now() / 1000, root.observationHeartbeat, root.observationSeenStamp)
+      root.observationMode = "unknown"
+      if (exitCode !== 0 || !parsed || typeof parsed.observe_only !== "boolean"
+          || parsed.observe_only !== root.observationExpected) {
+        root.observationPending = false
+        root.observationCommandConfirmed = false
+        if (root.lastError === "") root.lastError = "Could not confirm the mode change"
+        root.refresh()
+        return
+      }
+      root.observationCommandConfirmed = true
+      root.lastError = ""
+      root.lastResult = ""
+      observationConfirmTimer.restart()
+      root.refresh()
+      return
+    }
+    if (action === "preview" || action === "preview-cache") {
+      var plan = exitCode === 0 ? Model.previewDecision(parsed) : null
+      if (plan) {
+        root.previewDecision = plan
+        root.lastResult = Model.planSummary(plan)
+        root.lastError = ""
+      } else if (root.lastError === "") {
+        root.lastError = "Could not read a valid reclaim preview"
+      }
+    } else if (exitCode === 0 && parsed) {
+      // The config may have switched to observation since the last snapshot.
+      // Treat a safe observe response as a plan, never as measured gain.
+      root.previewDecision = Model.previewDecision(parsed)
+      root.lastResult = Model.summaryLine(parsed)
+      root.lastError = ""
+    } else if (root.lastError === "") {
+      root.lastError = "Memory reclaim action failed"
+    }
+    root.refresh()
+    actionDoneTimer.restart()
+  }
+
   Process {
     id: actionProc
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: {
-        var parsed = Model.parseResult(text)
-        if (parsed) {
-          root.lastResult = Model.summaryLine(parsed)
-          root.refresh()
-        } else {
-          root.lastResult = ""
-        }
-      }
+      onStreamFinished: root._collectAction(text)
     }
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: if (String(text || "").trim() !== "") root.lastError = String(text).trim().split("\n")[0]
     }
-    onExited: function(exitCode) {
-      root.busy = false
-      root.activeAction = ""
-      if (exitCode !== 0 && root.lastError === "") {
-        root.lastError = "Memory reclaim action failed"
-      } else if (exitCode === 0) {
-        root.lastError = ""
-      }
-      actionDoneTimer.restart()
+    onExited: function(exitCode) { root._recordActionExit(exitCode) }
+  }
+
+  Timer {
+    id: actionFinalizeTimer
+    interval: 1200
+    repeat: false
+    onTriggered: {
+      if (root.actionExitCode !== null) root._finishAction(root.actionExitCode)
     }
+  }
+
+  Timer {
+    id: observationConfirmTimer
+    interval: 90000
+    repeat: false
+    onTriggered: root._expireObservation()
   }
 
   Process {
@@ -628,7 +793,7 @@ Item {
         return
       }
       if (exitCode !== 0) {
-        root.lastError = "Could not restart protection for this version"
+        root.lastError = "Could not restart RAM Keeper for this version"
       } else {
         root.lastError = ""
         postStartRefreshTimer.restart()
@@ -720,6 +885,9 @@ Item {
         state: stateVal,
         free: freeVal,
         daemon: root.daemonUp,
+        observeOnly: root.observationPending || root.observationMode === "unknown" || !root.daemonUp
+          ? null : root.observationMode === "observe",
+        observationPending: root.observationPending,
         ticks: root.pollTicks,
         ageSeconds: ageVal,
         paused: root.pausedByUser || root.snoozed,
@@ -740,6 +908,7 @@ Item {
     function refresh(): void { root.refresh() }
     function relieve(): void { root.relieve() }
     function sweep(): void { root.sweep() }
+    function preview(): void { root.preview(false) }
 
     // F2: Pause / timed snooze / resume over IPC.
     function pause(): void { root.pauseDaemon() }

@@ -365,11 +365,10 @@ if systemctl --user is-active --quiet ram-keeper.service; then
 else
   warn "service did not come up; check: journalctl --user -u ram-keeper -n 40"
   warn "ExecStart resolves to: $(systemctl --user show ram-keeper.service -p ExecStart --value 2>/dev/null)"
-  die "RAM protection is not running; installation is incomplete"
+  die "RAM Keeper service is not running; installation is incomplete"
 fi
 
-# The notifier is optional: a machine with no notifications still gets full
-# protection, it just does not get told about it.
+# The notifier is optional and never changes the selected engine mode.
 if [[ -f "$HOME/.config/systemd/user/ram-keeper-notify.service" ]]; then
   systemctl --user enable ram-keeper-notify.service >/dev/null 2>&1 || true
   # `try-restart` is a no-op on an inactive unit, which means a fresh install
@@ -381,7 +380,7 @@ if [[ -f "$HOME/.config/systemd/user/ram-keeper-notify.service" ]]; then
   if systemctl --user is-active --quiet ram-keeper-notify.service; then
     ok "ram-keeper-notify.service is running (alerts on, one-click AI)"
   else
-    warn "notifier did not start (alerts off, protection unaffected)"
+    warn "notifier did not start (alerts off; daemon settings unchanged)"
   fi
   if [[ -x "$NOTIFY_SRC" ]]; then
     if bash -n "$NOTIFY_SRC"; then

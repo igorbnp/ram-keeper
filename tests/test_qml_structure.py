@@ -334,7 +334,7 @@ check("Model.js scans all 6 state glyphs as PUA",
       len(_extract_pua_glyphs(model)) >= 6,
       str(len(_extract_pua_glyphs(model))))
 
-apply = service.split("function applySnapshot", 1)[1].split("function considerVersionRestart", 1)[0]
+apply = service.split("function applySnapshot", 1)[1].split("function _applyObservationSnapshot", 1)[0]
 check("a snapshot poll keeps the action error", 'lastError = ""' not in apply)
 check("each action button has its own Working label",
       'activeAction === "relieve"' in panel and 'activeAction === "sweep"' in panel)
@@ -399,7 +399,7 @@ check("daemon control serialized with queue and failedMinHeartbeat guard (B-06)"
       and "id: pauseWrite" not in service and "id: pauseClear" not in service)
 check("Service.qml never shells out via sh -c",
       '"sh"' not in service and '"bash"' not in service)
-action_section = service.split("id: actionProc", 1)[1].split("id: daemonCtlProc", 1)[0]
+action_section = service.split("function _finishAction", 1)[1].split("id: daemonCtlProc", 1)[0]
 check("actionProc does not claim Done on empty/failed stdout",
       '"Done"' not in action_section)
 
@@ -444,6 +444,12 @@ check("Service.qml honours RAM_KEEPER_PYTHON and clears lastError on actionProc 
       "RAM_KEEPER_PYTHON" in service and "root.pythonBin" in service
       and 'root.lastError = ""' in action_section
       and '"Memory reclaim action failed"' in action_section)
+check("observation preview uses read-only plan argv, never raw reclaim",
+      '["--plan", cacheOnly === true ? "--sweep-cache" : "--relieve"]' in service
+      and 'root.keeper.preview(false)' in panel and 'root.keeper.preview(true)' in panel)
+check("observation mode waits for a newer matching snapshot",
+      "stamp <= root.observationFloor" in service and "mode !== expectedMode" in service
+      and "observationCommandConfirmed" in service and "root.modePending" in panel)
 check("Panel NEVER RECLAIMED lists all protected groups (no 4-item cap) and fills strip width (D9/G4)",
       "Model.protectedGroups(root.snap, 4)" not in panel
       and "Model.protectedGroups(root.snap)" in panel

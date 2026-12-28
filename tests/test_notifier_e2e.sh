@@ -99,6 +99,10 @@ new_case() {
   : >"$STUB/toasts"
   : >"$STUB/journal_calls"
   export HOME STUB
+  # Keep the sampled configuration parent separate from logs and the
+  # notifier stdout capture; those files legitimately change at launch.
+  mkdir -p "$CASE/config"
+  export RAM_KEEPER_CONFIG="$CASE/config/config.json"
   export PATH="$STUB:$ORIG_PATH"
 }
 
@@ -123,6 +127,127 @@ wait_for() {   # wait_for <seconds> <command...>
 
 toast_count() { wc -l <"$STUB/toasts" | tr -d ' '; }
 pidfile()    { cat "$CASE/.local/state/ram-keeper/notify.pid" 2>/dev/null; }
+
+# Fast, isolated checks of the actual reader and pressure/oom notification
+# formatter. No journal, notification service, or systemctl process runs.
+observation_fixtures() (
+  trap - EXIT
+  export HOME="$B/observation"
+  export RAM_KEEPER_STATE_DIR="$HOME/state"
+  export RAM_KEEPER_CONFIG="$HOME/config.fixture.json"
+  mkdir -p "$RAM_KEEPER_STATE_DIR"
+  # Source the shipped function definitions without invoking their supervisor.
+  source <(sed '$d' "$NOTIFY")
+  send() { printf '%s\n' "$3" "$4" "$5"; }
+  can_announce() { return 0; }
+  mark_announced() { :; }
+  log_event() { :; }
+  sleep() { exit 0; }
+  render_pressure() { (watch_pressure); }
+  local now now_s old text ctx
+  now_s=$(date +%s)
+  now=$(date +%s.%N)
+  old=$((now_s - 3600))
+  fixture() {
+    local flags="$1" decision_at="$2" snap_at="$3" acted="$4"
+    printf '{"state":"critical","free_percent":4,"memory_reading_valid":true,"checked_at":%s,%s"decision":{"mode":"%s","checked_at":%s,"planned_bytes":536870912,"requested_bytes":0,"targets":[]},"relief":{"acted":%s,"freed":%s},"session_stats":{"last_relief_bytes":536870912}}\n' \
+      "$snap_at" "$flags" "$5" "$decision_at" "$acted" "$6" >"$STATE_DIR/state.json"
+  }
+  fixture '"observe_only":true,' "$now" "$now" false observe 0
+  text=$(render_pressure)
+  if [[ "$text" == *"Observation only"* && "$text" != *"MB freed"* && "$text" != *"Last pass reclaimed"* ]]; then
+    ok "observation alerts on critical pressure without claiming reclaimed bytes"
+  else bad "observation alert omitted mode or borrowed a plan/historical amount"; fi
+  ctx=$(_oom_state_context)
+  if [[ "$ctx" == *"mode=observe"* && "$ctx" != *"last_reclaimed"* && "$ctx" != *"512MB"* ]]; then
+    ok "OOM context reports observation and omits historic reclamation"
+  else bad "OOM context incorrectly attributed historical relief to observation"; fi
+  fixture '"observe_only":true,' "$now" "$now" true active 536870912
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* && "$text" != *"Last pass reclaimed"* ]]; then
+    ok "contradictory flag/decision never claims reclamation"
+  else bad "contradictory observation decision claimed active reclamation"; fi
+  fixture '"observe_only":true,' "$now" "$now" true observe 536870912
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* ]]; then
+    ok "observation relief contradicting zero-work contract is unconfirmed"
+  else bad "observation with impossible actual relief was reported as confirmed"; fi
+  fixture '"observe_only":"false",' "$now" "$now" true active 536870912
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* ]]; then
+    ok "malformed flag is not active"
+  else bad "malformed flag was treated as active"; fi
+  fixture '' "$now" "$now" true active 536870912
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* ]]; then
+    ok "legacy snapshot missing mode never implies active reclaim"
+  else bad "missing mode was treated as active"; fi
+  fixture '"observe_only":false,' "$now" "$now" true active 536870912
+  text=$(render_pressure)
+  if [[ "$text" == *"512 MB freed"* && "$text" != *"Observation only"* ]]; then
+    ok "fresh active snapshot retains actual latest-pass evidence"
+  else bad "valid active relief was hidden or misclassified"; fi
+  # The CLI may change saved mode without forging a daemon heartbeat.
+  # A still-fresh old active decision must not certify mode after this write.
+  printf '%s\n' '{"observe_only":true}' >"$RAM_KEEPER_CONFIG"
+  touch -d "@$((now_s + 1))" "$RAM_KEEPER_CONFIG"
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* ]]; then
+    ok "newer saved settings invalidate a still-fresh old active mode"
+  else bad "older active snapshot outlived a saved mode transition"; fi
+  rm -f "$RAM_KEEPER_CONFIG"
+  ln -s "$HOME/config-missing" "$RAM_KEEPER_CONFIG"
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* ]]; then
+    ok "unresolvable saved settings do not certify mode"
+  else bad "broken configuration reference was treated as current active mode"; fi
+  rm -f "$RAM_KEEPER_CONFIG"
+  # Metadata-preserving replacement can keep an old mtime; Linux ctime
+  # and the config parent reveal that the authoritative setting changed.
+  printf '%s\n' '{"observe_only":true}' >"$HOME/config-prepared"
+  touch -d "@$old" "$HOME/config-prepared"
+  cp -p "$HOME/config-prepared" "$RAM_KEEPER_CONFIG"
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* ]]; then
+    ok "ctime detects settings replacement that preserves old mtime"
+  else bad "mtime-preserving config replacement retained stale active claims"; fi
+  rm -f "$RAM_KEEPER_CONFIG"
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* ]]; then
+    ok "config parent metadata detects deletion after the decision"
+  else bad "config deletion retained stale active claims"; fi
+  now=$(date +%s.%N)
+  fixture '"observe_only":false,' "$now" "$now" true active 536870912
+  : >"$STATE_DIR/observe-only"
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* ]]; then
+    ok "durable observation latch vetoes active claims"
+  else bad "fresh active snapshot overrode durable observation latch"; fi
+  rm -f "$STATE_DIR/observe-only"
+  mkdir "$STATE_DIR/observe-only"
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* ]]; then
+    ok "malformed latch also vetoes active claims"
+  else bad "nonregular latch was treated as absent"; fi
+  rmdir "$STATE_DIR/observe-only"
+  fixture '"observe_only":false,' "$old" "$now" true active 536870912
+  text=$(render_pressure)
+  if [[ "$text" == *"Reclaim mode not confirmed"* && "$text" != *"MB freed"* ]]; then
+    ok "stale decision cannot certify active mode"
+  else bad "stale decision was treated as current mode"; fi
+  fixture '"observe_only":true,' "$old" "$old" false observe 0
+  text=$(render_pressure)
+  check "stale snapshot creates no current pressure alert" "$text" ""
+  check "stale snapshot supplies no current OOM context" "$(_oom_state_context)" ""
+  exit "$((fails > 0 ? 1 : 0))"
+)
+if [[ "${1:-}" == "--observation-only" ]]; then
+  observation_fixtures
+  exit $?
+fi
+if ! observation_fixtures; then
+  bad "observation mode boundary fixtures failed"
+fi
 
 echo "== 1. a stale PID file must not disable the notifier forever =="
 new_case stale-pid
@@ -206,14 +331,14 @@ export RAM_KEEPER_DAEMON_POLL=1 RAM_KEEPER_PRESSURE_POLL=2
 launch
 sleep 2                       # one poll: was_alive=1
 echo inactive >"$STUB/systemctl_state"
-if wait_for 8 grep -q 'RAM protection stopped' "$STUB/toasts"; then
+if wait_for 8 grep -q 'RAM Keeper service stopped' "$STUB/toasts"; then
   ok "a stopped daemon produced a toast"
 else
   bad "the daemon stopped and nothing was said"
 fi
 # And it must not nag every second while it stays down.
 sleep 3
-count="$(grep -c 'RAM protection stopped' "$STUB/toasts")"
+count="$(grep -c 'RAM Keeper service stopped' "$STUB/toasts")"
 [[ "$count" == "1" ]] && ok "announced the transition once, not repeatedly" \
                       || bad "nagged $count times for one failure"
 unset RAM_KEEPER_DAEMON_POLL RAM_KEEPER_PRESSURE_POLL
@@ -233,7 +358,7 @@ unset RAM_KEEPER_DAEMON_POLL RAM_KEEPER_PRESSURE_POLL
 echo
 echo "== 4c. critical without an action does not claim it is reclaiming =="
 new_case no-reclaim
-printf '%s\n' '{"state":"critical","free_percent":5.0,"relief":{"acted":false,"skipped_anon":"no-zram-room"}}' \
+printf '%s\n' '{"checked_at":'"$(date +%s.%N)"',"observe_only":false,"decision":{"mode":"active","checked_at":'"$(date +%s.%N)"'},"state":"critical","free_percent":5.0,"relief":{"acted":false,"skipped_anon":"no-zram-room"}}' \
   >"$CASE/.local/state/ram-keeper/state.json"
 export RAM_KEEPER_DAEMON_POLL=1 RAM_KEEPER_PRESSURE_POLL=1
 launch
@@ -254,7 +379,7 @@ unset RAM_KEEPER_DAEMON_POLL RAM_KEEPER_PRESSURE_POLL
 echo
 echo "== 4d. critical with only protected apps names them =="
 new_case held
-printf '%s\n' '{"state":"critical","free_percent":5.0,"held_by":["ollama","hermes"],"relief":{"acted":false}}' \
+printf '%s\n' '{"checked_at":'"$(date +%s.%N)"',"observe_only":false,"decision":{"mode":"active","checked_at":'"$(date +%s.%N)"'},"state":"critical","free_percent":5.0,"held_by":["ollama","hermes"],"relief":{"acted":false}}' \
   >"$CASE/.local/state/ram-keeper/state.json"
 export RAM_KEEPER_DAEMON_POLL=1 RAM_KEEPER_PRESSURE_POLL=1
 launch
@@ -349,7 +474,7 @@ unset RAM_KEEPER_DAEMON_POLL RAM_KEEPER_PRESSURE_POLL
 echo
 echo "== 9. F5 + D-17: culprit/relief context + global rate-limit (max 3/5m) =="
 new_case enrich-and-ratelimit
-printf '%s\n' '{"state":"critical","free_percent":6.0,"forecast":{"culprit":"chromium"},"relief":{"acted":true,"freed":157286400}}' \
+printf '%s\n' '{"checked_at":'"$(date +%s.%N)"',"observe_only":false,"decision":{"mode":"active","checked_at":'"$(date +%s.%N)"'},"state":"critical","free_percent":6.0,"forecast":{"culprit":"chromium"},"relief":{"acted":true,"freed":157286400}}' \
   >"$CASE/.local/state/ram-keeper/state.json"
 cat >"$STUB/oom_lines" <<'BURSTEOF'
 Memory cgroup out of memory: Killed process 101 (app1) total-vm:100kB
@@ -365,7 +490,7 @@ check "global anti-flood capped burst at 3 toasts" "$(toast_count)" "3"
 stop_pid "$P"
 # Separate case to verify enriched critical pressure toast text without racing OOM burst
 new_case enrich-only
-printf '%s\n' '{"state":"critical","free_percent":6.0,"forecast":{"culprit":"chromium"},"relief":{"acted":true,"freed":157286400}}' \
+printf '%s\n' '{"checked_at":'"$(date +%s.%N)"',"observe_only":false,"decision":{"mode":"active","checked_at":'"$(date +%s.%N)"'},"state":"critical","free_percent":6.0,"forecast":{"culprit":"chromium"},"relief":{"acted":true,"freed":157286400}}' \
   >"$CASE/.local/state/ram-keeper/state.json"
 launch
 if wait_for 6 grep -q 'Biggest grower: chromium' "$STUB/toasts" \
@@ -426,7 +551,7 @@ sleep 2
 touch "$CASE/.local/state/ram-keeper/paused-by-user"
 printf '{"set_at":1700000000,"paused_until":1999999999}\n' >"$CASE/.local/state/ram-keeper/pause.json"
 echo inactive >"$STUB/systemctl_state"
-if wait_for 8 grep -q 'RAM protection stopped' "$STUB/toasts"; then
+if wait_for 8 grep -q 'RAM Keeper service stopped' "$STUB/toasts"; then
   ok "daemon crash during timed snooze still produced alert"
 else
   bad "timed snooze suppressed daemon-down alert"
@@ -489,7 +614,7 @@ echo "== 16. Daemon down at notifier startup is reported after a grace poll =="
 new_case daemon-inactive-at-startup
 echo inactive >"$STUB/systemctl_state"
 launch
-if wait_for 6 grep -q 'RAM protection stopped' "$STUB/toasts"; then
+if wait_for 6 grep -q 'RAM Keeper service stopped' "$STUB/toasts"; then
   ok "startup failure produced daemon-down toast"
 else
   bad "startup failure was silent"
@@ -535,7 +660,7 @@ unset RAM_KEEPER_DAEMON_POLL RAM_KEEPER_PRESSURE_POLL
 echo
 echo "== 19. A reported successful pass without an amount does not borrow historic bytes =="
 new_case missing-current-amount
-printf '%s\n' '{"state":"critical","free_percent":3.0,"relief":{"acted":true},"session_stats":{"last_relief_bytes":524288000}}' >"$CASE/.local/state/ram-keeper/state.json"
+printf '%s\n' '{"checked_at":'"$(date +%s.%N)"',"observe_only":false,"decision":{"mode":"active","checked_at":'"$(date +%s.%N)"'},"state":"critical","free_percent":3.0,"relief":{"acted":true},"session_stats":{"last_relief_bytes":524288000}}' >"$CASE/.local/state/ram-keeper/state.json"
 export RAM_KEEPER_DAEMON_POLL=2 RAM_KEEPER_PRESSURE_POLL=1
 launch
 if wait_for 6 grep -q 'Last reclaim pass reported freeing memory' "$STUB/toasts" && ! grep -q '500 MB' "$STUB/toasts"; then

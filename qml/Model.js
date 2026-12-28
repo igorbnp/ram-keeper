@@ -449,6 +449,115 @@ function parseJsonLine(line) {
   return parseSnapshot(text);
 }
 
+// Observation plans are deliberately separate from measured results. Neither a
+// missing mode nor a planned byte count proves that a write occurred.
+function observationMode(snapshot) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return "unknown";
+  if (snapshot.observe_only === true) return "observe";
+  if (snapshot.observe_only === false) return "active";
+  return "unknown";
+}
+
+function decisionReasonLabel(reason) {
+  if (typeof reason !== "string") return "";
+  if (reason === "no pressure" || /^no pressure \(state=ok, free=\d+(?:\.\d+)?%\)$/.test(reason))
+    return "No memory pressure was detected.";
+  var pressure = /^state=(ok|critical|tight|stalling|trending), free=(\d+(?:\.\d+)?)%, target=(\d+(?:\.\d+)?)%$/.exec(reason);
+  if (pressure && Number(pressure[2]) <= 100 && Number(pressure[3]) <= 100) {
+    return "Available RAM " + pressure[2] + "% · configured target " + pressure[3] + "%.";
+  }
+  switch (reason) {
+    case "paused": return "Automatic reclaim is paused.";
+    case "paused during planning": return "Reclaim was paused while planning.";
+    case "memory reading unavailable; refusing to reclaim": return "Memory reading unavailable. No reclaim request is planned.";
+    case "no eligible requests": return "No eligible memory requests were found.";
+    case "no reachable pages": return "No reachable pages were found.";
+    case "trending within floor margin": return "The forecast is within the threshold margin; waiting.";
+    case "no-zram-room": return "App-memory reclaim is blocked: no verified zram space.";
+    case "psi-full-thrash": return "App-memory reclaim is blocked: the system is thrashing.";
+    case "reclaim busy or lock unavailable": return "Reclaim is busy or its lock is unavailable.";
+  }
+  return reason;
+}
+
+function decisionInfo(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+      || (value.mode !== "observe" && value.mode !== "active")
+      || typeof value.reason !== "string" || !value.reason.trim()
+      || typeof value.blocked_reason !== "string"
+      || typeof value.checked_at !== "number" || !isFinite(value.checked_at)
+      || value.checked_at <= 0) return null;
+  var validBytes = function(n) {
+    return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  };
+  if (!validBytes(value.requested_bytes) || !validBytes(value.planned_bytes)
+      || value.planned_bytes > value.requested_bytes || !Array.isArray(value.targets)
+      || !validBytes(value.target_count) || value.target_count < value.targets.length
+      || value.targets.length > 32) return null;
+  var total = 0;
+  var targets = [];
+  for (var i = 0; i < value.targets.length; i++) {
+    var t = value.targets[i];
+    if (!t || typeof t !== "object" || Array.isArray(t)
+        || typeof t.label !== "string" || !t.label.trim()
+        || (t.kind !== "cache" && t.kind !== "anon")
+        || !validBytes(t.requested_bytes) || t.requested_bytes === 0) return null;
+    total += t.requested_bytes;
+    if (!Number.isSafeInteger(total) || total > value.planned_bytes) return null;
+    targets.push({ label: t.label, kind: t.kind, requestedBytes: t.requested_bytes });
+  }
+  if (value.target_count === targets.length ? total !== value.planned_bytes
+      : (targets.length !== 32 || total >= value.planned_bytes)) return null;
+  return {
+    mode: value.mode, reason: value.reason, blockedReason: value.blocked_reason,
+    reasonLabel: decisionReasonLabel(value.reason),
+    blockedLabel: value.blocked_reason === value.reason
+      ? "" : decisionReasonLabel(value.blocked_reason),
+    requestedBytes: value.requested_bytes, plannedBytes: value.planned_bytes,
+    targets: targets, targetCount: value.target_count, checkedAt: value.checked_at
+  };
+}
+
+function snapshotDecision(snapshot) {
+  var d = decisionInfo(snapshot && snapshot.decision);
+  return d && d.mode === observationMode(snapshot) ? d : null;
+}
+
+// A matching mode flag alone cannot confirm that the running helper is the
+// installed one or that an observation frame contains no measured reclaim.
+function confirmedObservationMode(snapshot, diskVersion) {
+  if (!snapshot || typeof diskVersion !== "string"
+      || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(diskVersion)
+      || snapshot.version !== diskVersion) return "unknown";
+  var decision = snapshotDecision(snapshot);
+  if (!decision || typeof snapshot.checked_at !== "number" || !isFinite(snapshot.checked_at)
+      || snapshot.checked_at <= 0 || decision.checkedAt > snapshot.checked_at + 0.001) return "unknown";
+  var mode = observationMode(snapshot);
+  if (mode === "observe") {
+    var relief = snapshot.relief;
+    if (!relief || typeof relief !== "object" || Array.isArray(relief)
+        || relief.acted !== false || relief.freed !== 0
+        || (relief.swapped_out !== undefined && relief.swapped_out !== 0)
+        || (relief.actions !== undefined && (!Array.isArray(relief.actions) || relief.actions.length !== 0))) return "unknown";
+  }
+  return mode;
+}
+
+function previewDecision(result) {
+  if (!result || observationMode(result) === "unknown" || result.acted !== false
+      || result.freed !== 0 || !Array.isArray(result.actions) || result.actions.length !== 0
+      || (result.swapped_out !== undefined && result.swapped_out !== 0)) return null;
+  var d = decisionInfo(result.decision);
+  return d && d.mode === "observe" ? d : null;
+}
+
+function planSummary(decision) {
+  if (!decision) return "";
+  return decision.plannedBytes > 0
+    ? formatBytes(decision.plannedBytes) + " planned · no memory changes"
+    : "No request planned · no memory changes";
+}
+
 // Manual commands include action outcomes; the periodic snapshot only carries
 // the reason. Neither signal identifies which device the kernel actually used.
 function reclaimNotice(result) {
@@ -473,6 +582,9 @@ function reclaimNotice(result) {
 
 function summaryLine(result) {
   if (!result || typeof result !== "object" || Array.isArray(result)) return "";
+  var preview = previewDecision(result);
+  if (preview) return planSummary(preview);
+  if (result.mode === "observe" || result.observe_only === true) return "Observation result unavailable";
   var note = reclaimNotice(result);
   if (!result.acted) return note || "No memory reclaimed";
   var parts = [];
@@ -718,6 +830,13 @@ if (typeof module !== "undefined" && module.exports) {
     parseSnapshot: parseSnapshot,
     parseResult: parseResult,
     parseJsonLine: parseJsonLine,
+    observationMode: observationMode,
+    decisionInfo: decisionInfo,
+    decisionReasonLabel: decisionReasonLabel,
+    confirmedObservationMode: confirmedObservationMode,
+    snapshotDecision: snapshotDecision,
+    previewDecision: previewDecision,
+    planSummary: planSummary,
     summaryLine: summaryLine,
     parsePauseState: parsePauseState,
     watchLine: watchLine,

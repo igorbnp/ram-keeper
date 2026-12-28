@@ -42,6 +42,17 @@ lower. There's no reason to raise it — the daemon does nothing when healthy.
 |---|---|---|
 | `cache_first` | `true` | Drop page cache before touching anonymous memory. Set to `false` only if you're convinced the cache churn is hurting more than it helps — normally it never does. |
 
+### Observation mode
+
+`observe_only` defaults to `false` on a valid legacy configuration. Toggle it
+using the panel or the `--observe-only on|off` command. An unreadable or malformed
+configuration cannot authorize reclaim. An opt-in safety latch remains set even
+if the config is restored or deleted; only a verified explicit off clears it.
+Observation is independent of snooze
+and pause; resuming a pause does not turn it off. See
+[the observation contract](docs/observation-mode.md) for preview commands and
+transition/compatibility limits.
+
 ## Swap and request safety
 
 Anonymous reclaim requires a complete, readable swap inventory and verified

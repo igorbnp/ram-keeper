@@ -36,6 +36,18 @@ Panel {
   readonly property bool pausedOrSnoozed: !!(root.keeper && (root.keeper.pausedByUser || root.keeper.snoozed))
   readonly property bool daemonOff: root.pausedOrSnoozed || (root.loaded && !root.daemonUp)
   readonly property bool ctlBusy: !!(root.keeper && root.keeper.daemonCtlBusy)
+  readonly property bool modePending: !!(root.keeper && root.keeper.observationPending)
+  readonly property string mode: root.keeper && root.daemonUp && !root.modePending
+    ? root.keeper.observationMode : "unknown"
+  readonly property bool observing: root.mode === "observe"
+  readonly property bool canChangeMode: root.actionsReady && root.daemonUp
+    && root.mode !== "unknown" && !root.ctlBusy && !root.busy && !root.modePending
+  readonly property var decision: root.detailsOpen && root.keeper
+    ? (root.keeper.previewDecision || (root.loaded && root.mode !== "unknown"
+      && root.snap.checked_at === root.keeper.observationHeartbeat
+      && Model.observationMode(root.snap) === root.mode
+      ? Model.snapshotDecision(root.snap) : null)) : null
+  readonly property bool manualPreview: !!(root.keeper && root.keeper.previewDecision)
   readonly property double liveNow: {
     var tick = root.keeper ? root.keeper.pollTicks : 0
     void tick
@@ -250,10 +262,13 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             iconText: "󰐥"
             tooltipText: !root.actionsReady ? "Not connected"
-              : (root.daemonUp ? "Automatic protection is on" : "Automatic protection is off")
+              : (root.daemonUp
+                ? (root.observing ? "Observation daemon is running"
+                  : (root.mode === "active" ? "Automatic reclaim is enabled" : "Daemon running · mode unconfirmed"))
+                : "Daemon is paused or not running")
             foreground: root.daemonUp ? root.foreground : root.urgentColor
             hoverColor: root.daemonUp ? root.foreground : root.urgentColor
-            enabled: root.actionsReady && !root.ctlBusy
+            enabled: root.actionsReady && !root.ctlBusy && !root.modePending
             onClicked: {
               if (!root.keeper) return
               root.daemonUp ? root.keeper.stopDaemon() : root.keeper.startDaemon()
@@ -461,8 +476,11 @@ Panel {
 
         Text {
           width: parent.width
-          visible: root.busy || (root.actionsReady && !!root.keeper.lastResult)
-          text: root.busy ? "Reclaiming memory…" : (root.keeper ? root.keeper.lastResult : "")
+          visible: (root.busy && !root.modePending) || (root.actionsReady && !!root.keeper.lastResult)
+          text: root.busy
+            ? (root.keeper.activeAction === "preview" || root.keeper.activeAction === "preview-cache"
+                ? "Reading reclaim plan…" : "Reclaiming memory…")
+            : (root.keeper ? root.keeper.lastResult : "")
           textFormat: Text.PlainText
           color: root.foreground
           font.family: Style.font.family
@@ -474,7 +492,15 @@ Panel {
         Text {
           width: parent.width
           visible: root.loaded
-          text: Model.watchLine(root.snap, root.daemonUp, root.liveNow)
+          text: root.modePending ? (root.busy ? "Saving mode · waiting for confirmation…"
+              : "Waiting for the daemon to confirm mode…")
+            : root.observing
+              ? ("OBSERVATION  /  Last reported mode"
+                + (root.measurementReady ? "" : " · memory reading unavailable"))
+              : root.mode === "unknown" && root.daemonUp
+                ? "Reclaim mode unconfirmed · preview only"
+                : Model.watchLine(root.snap, root.daemonUp, root.liveNow)
+                  + (root.mode === "unknown" ? " · preview only" : "")
           textFormat: Text.PlainText
           color: root.daemonUp ? root.foreground : root.urgentColor
           font.family: Style.font.family
@@ -497,7 +523,8 @@ Panel {
           width: parent.width
           visible: root.loaded && root.sessionImpact !== null && !!root.sessionImpact.lastLabel
           text: root.sessionImpact && root.sessionImpact.lastLabel
-            ? "LAST INTERVENTION  /  " + root.sessionImpact.lastLabel : ""
+            ? (root.observing ? "LAST ACTUAL INTERVENTION  /  " : "LAST INTERVENTION  /  ")
+              + root.sessionImpact.lastLabel : ""
           textFormat: Text.PlainText
           color: root.foreground
           opacity: 0.85
@@ -515,10 +542,19 @@ Panel {
             objectName: "memoryPrimary"
             width: (parent.width - Style.space(8)) * 0.60
             implicitHeight: Style.space(40)
-            text: root.keeper && root.keeper.activeAction === "relieve" ? "Working…" : "Free memory now"
-            enabled: root.actionsReady && !root.busy
+            text: root.keeper && (root.keeper.activeAction === "relieve"
+                  || root.keeper.activeAction === "preview") ? "Working…"
+              : (root.mode === "active" ? "Free memory now" : "Preview reclaim")
+            enabled: root.actionsReady && !root.busy && !root.modePending
             hoverEnabled: true
-            onClicked: if (root.keeper) root.keeper.relieve()
+            Accessible.description: root.mode === "active"
+              ? "Ask the daemon to reclaim memory."
+              : "Read the reclaim plan without changing memory."
+            onClicked: {
+              if (!root.keeper) return
+              if (root.mode === "active") root.keeper.relieve()
+              else root.keeper.preview(false)
+            }
             contentItem: Text {
               text: relieveButton.text
               textFormat: Text.PlainText
@@ -572,6 +608,130 @@ Panel {
               border.color: root.accentColor
             }
           }
+        }
+
+        PanelSeparator { width: parent.width; visible: root.detailsOpen; foreground: root.foreground }
+
+        PanelSectionHeader {
+          width: parent.width
+          visible: root.detailsOpen
+          text: "RECLAIM MODE"
+          foreground: root.foreground
+        }
+
+        Text {
+          width: parent.width
+          visible: root.detailsOpen
+          text: root.modePending ? "Mode change in progress. Waiting for confirmation."
+            : root.observing ? "Last reported mode: observation. Ram Keeper measures and plans without requesting reclaim; previews are always read-only."
+            : root.mode === "active" ? "Last reported mode: automatic reclaim. Observation lets you inspect requests first."
+            : "Mode is unconfirmed. Only read-only previews are available."
+          textFormat: Text.PlainText
+          color: root.foreground
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          wrapMode: Text.Wrap
+        }
+
+        Button {
+          objectName: "memoryMode"
+          visible: root.detailsOpen && (root.mode !== "unknown" || root.modePending)
+          width: parent.width
+          text: root.modePending ? "Changing mode…"
+            : (root.observing ? "Enable automatic reclaim" : "Enter observation mode")
+          enabled: root.canChangeMode
+          foreground: root.foreground
+          accent: root.accentColor
+          onClicked: if (root.keeper) root.keeper.setObservationMode(!root.observing)
+        }
+
+        PanelSeparator { width: parent.width; visible: root.detailsOpen; foreground: root.foreground }
+
+        PanelSectionHeader {
+          width: parent.width
+          visible: root.detailsOpen
+          text: "WHY THIS DECISION"
+          foreground: root.foreground
+        }
+
+        Text {
+          width: parent.width
+          visible: root.detailsOpen
+          text: root.decision
+            ? ((root.manualPreview ? "Manual preview · " : "Latest decision · ")
+              + root.decision.reasonLabel)
+            : "No current decision available. Preview reclaim to inspect a plan."
+          textFormat: Text.PlainText
+          color: root.foreground
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+          wrapMode: Text.Wrap
+        }
+
+        Text {
+          width: parent.width
+          visible: root.detailsOpen && root.decision !== null
+          text: root.decision
+            ? (root.decision.plannedBytes === 0
+              ? "No request planned."
+              : ("Budget " + Model.formatBytes(root.decision.requestedBytes)
+                + " · planned " + Model.formatBytes(root.decision.plannedBytes)
+                + ". Planned requests are not measured gains.")) : ""
+          textFormat: Text.PlainText
+          color: root.foreground
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.Wrap
+        }
+
+        Text {
+          width: parent.width
+          visible: root.detailsOpen && root.decision !== null && !!root.decision.blockedLabel
+          text: root.decision ? root.decision.blockedLabel : ""
+          textFormat: Text.PlainText
+          color: root.foreground
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.Wrap
+        }
+
+        Repeater {
+          model: root.decision ? root.decision.targets : []
+          Row {
+            required property var modelData
+            width: column.width
+            spacing: Style.space(6)
+            Text {
+              width: parent.width - planBytes.implicitWidth - parent.spacing
+              text: modelData.label + (modelData.kind === "cache" ? " · cache" : " · app memory")
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+            Text {
+              id: planBytes
+              text: Model.formatBytes(modelData.requestedBytes)
+              textFormat: Text.PlainText
+              color: root.foreground
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+          }
+        }
+
+        Text {
+          width: parent.width
+          visible: root.detailsOpen && root.decision !== null
+            && root.decision.targetCount > root.decision.targets.length
+          text: root.decision
+            ? ((root.decision.targetCount - root.decision.targets.length) + " more planned targets") : ""
+          textFormat: Text.PlainText
+          color: root.foreground
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.Wrap
         }
 
         PanelSeparator { width: parent.width; visible: root.detailsOpen; foreground: root.foreground }
@@ -673,11 +833,17 @@ Panel {
         Button {
           visible: root.detailsOpen
           width: parent.width
-          text: root.keeper && root.keeper.activeAction === "sweep" ? "Working…" : "Drop cache"
-          enabled: root.actionsReady && !root.busy
+          text: root.keeper && (root.keeper.activeAction === "sweep"
+                || root.keeper.activeAction === "preview-cache") ? "Working…"
+            : (root.mode === "active" ? "Drop cache" : "Preview cache")
+          enabled: root.actionsReady && !root.busy && !root.modePending
           foreground: root.foreground
           accent: root.accentColor
-          onClicked: if (root.keeper) root.keeper.sweep()
+          onClicked: {
+            if (!root.keeper) return
+            if (root.mode === "active") root.keeper.sweep()
+            else root.keeper.preview(true)
+          }
         }
 
         // ---------------------------------------------- F2: snooze / pause
@@ -689,7 +855,7 @@ Panel {
           Button {
             width: (parent.width - Style.space(8) * 2) / 3
             text: "Snooze 30m"
-            enabled: root.actionsReady && !root.ctlBusy
+            enabled: root.actionsReady && !root.ctlBusy && !root.modePending
             foreground: root.foreground
             accent: root.accentColor
             onClicked: if (root.keeper) root.keeper.snoozeDaemon(30)
@@ -698,7 +864,7 @@ Panel {
           Button {
             width: (parent.width - Style.space(8) * 2) / 3
             text: "Snooze 1h"
-            enabled: root.actionsReady && !root.ctlBusy
+            enabled: root.actionsReady && !root.ctlBusy && !root.modePending
             foreground: root.foreground
             accent: root.accentColor
             onClicked: if (root.keeper) root.keeper.snoozeDaemon(60)
@@ -707,7 +873,7 @@ Panel {
           Button {
             width: (parent.width - Style.space(8) * 2) / 3
             text: root.pausedOrSnoozed ? "Resume" : (root.daemonOff ? "Start" : "Pause")
-            enabled: root.actionsReady && !root.ctlBusy
+            enabled: root.actionsReady && !root.ctlBusy && !root.modePending
             foreground: root.daemonOff ? root.accentColor : root.foreground
             accent: root.accentColor
             onClicked: {

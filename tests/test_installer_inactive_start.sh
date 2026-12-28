@@ -10,7 +10,9 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin" "$TMP/home"
 export HOME="$TMP/home"
+export RAM_KEEPER_CONFIG="$TMP/config.fixture.json"
 export SYSTEMCTL_LOG="$TMP/systemctl.log"
+export HELPER_CALLS="$TMP/helper-calls.log"
 export SYSTEMCTL_ACTIVE="$TMP/ram-keeper-active"
 export NOTIFY_ACTIVE="$TMP/ram-keeper-notify-active"
 export PATH="$TMP/bin:$PATH"
@@ -57,6 +59,11 @@ cat >"$TMP/bin/python-fixture" <<'MOCK'
 #!/usr/bin/env bash
 case "${2:-}" in
   --once)
+    printf '%s\n' "$2" >>"$HELPER_CALLS"
+    if [[ "${OBSERVE_FIXTURE:-0}" == 1 ]]; then
+      printf '%s\n' '{"free_percent":40,"mem_total":8192,"state":"ok","memory_reading_valid":true,"observe_only":true,"decision":{"mode":"observe","planned_bytes":0},"relief":{"acted":false,"freed":0}}'
+      exit 0
+    fi
     case "${FAIL_HELPER_SNAPSHOT:-}" in
       exit) exit 1 ;;
       invalid) echo 'not json' ;;
@@ -64,7 +71,8 @@ case "${2:-}" in
       *) printf '%s\n' '{"free_percent":40,"mem_total":8192,"state":"ok","memory_reading_valid":true}' ;;
     esac ;;
 
-  --doctor) echo 'fixture doctor'; exit 0 ;;
+  --doctor) printf '%s\n' "$2" >>"$HELPER_CALLS"; echo 'fixture doctor'; exit 0 ;;
+  --observe-only|--relieve|--sweep-cache|--resume|--pause|--daemon|--plan) printf '%s\n' "$2" >>"$HELPER_CALLS"; exit 99 ;;
   *) exec /usr/bin/python3 "$@" ;;
 esac
 MOCK
@@ -102,6 +110,23 @@ if [[ ! -f "$HOME/.config/user-tmpfiles.d/ram-keeper.conf" ]]; then
   exit 1
 fi
 echo "PASS: inactive RAM Keeper and notifier services were started"
+# Updating an observation installation must not modify the saved mode or make
+# an active-protection claim. Only the read-only snapshot is needed.
+printf '%s\n' '{"observe_only":true}' >"$RAM_KEEPER_CONFIG"
+cp "$RAM_KEEPER_CONFIG" "$TMP/observation-config.before"
+if ! OBSERVE_FIXTURE=1 "$PLUGIN/install.sh" >"$TMP/observation-install.log" 2>&1; then
+  cat "$TMP/observation-install.log"
+  echo "FAIL: observation installer could not complete read-only health proof"
+  exit 1
+fi
+if ! cmp -s "$TMP/observation-config.before" "$RAM_KEEPER_CONFIG" \
+   || grep -qvE '^(--once|--doctor)$' "$HELPER_CALLS" \
+   || grep -qiE 'protection (is running|unaffected|enabled)|automatic reclamation enabled' "$TMP/observation-install.log"; then
+  echo "FAIL: installation changed observation mode or claimed active protection"
+  exit 1
+fi
+echo "PASS: observation installation preserves config and invokes only read-only helper checks"
+
 rm -f "$SYSTEMCTL_ACTIVE"
 if FAIL_DAEMON_START=1 "$PLUGIN/install.sh" >"$TMP/failure.log" 2>&1; then
   cat "$TMP/failure.log"

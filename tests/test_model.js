@@ -485,6 +485,52 @@ const impact = M.sessionImpactRow({
     last_relief_ts: 1799999820, last_relief_bytes: 210 * MB, last_relief_label: "Chromium"
   }
 }, 1800000000);
+const planTime = 1800000000;
+const plannedDecision = {
+  mode: "observe", reason: "Low available memory", requested_bytes: 512*1048576,
+  planned_bytes: 256*1048576, target_count:1, targets: [{label:"Browser",kind:"cache",requested_bytes:256*1048576}],
+  blocked_reason: "", checked_at: planTime
+};
+const planEnvelope = {observe_only:true,acted:false,freed:0,actions:[],decision:plannedDecision};
+check("observation requires exact booleans; absent and malformed never imply active",
+  M.observationMode({observe_only:true})==="observe" && M.observationMode({observe_only:false})==="active"
+  && M.observationMode({})==="unknown" && M.observationMode({observe_only:"false"})==="unknown");
+check("preview plan bytes are not measured gains",
+  M.previewDecision(planEnvelope).plannedBytes===256*1048576
+  && /planned.*no memory changes/.test(M.summaryLine(planEnvelope))
+  && !/freed|saved/.test(M.summaryLine(planEnvelope)));
+check("active config may explicitly preview without writes",
+  M.previewDecision({...planEnvelope,observe_only:false})!==null);
+check("decision rejects inconsistent sums, mode, missing and negative fields",
+  M.decisionInfo({...plannedDecision,planned_bytes:512*1048576})===null
+  && M.decisionInfo({...plannedDecision,mode:"invalid"})===null
+  && M.decisionInfo({...plannedDecision,requested_bytes:-1})===null
+  && M.decisionInfo({...plannedDecision,targets:null})===null
+  && M.snapshotDecision({observe_only:false,decision:plannedDecision})===null);
+check("preview must report zero writes and gains; malicious envelopes are rejected",
+  M.previewDecision({...planEnvelope,acted:true})===null
+  && M.previewDecision({...planEnvelope,freed:1})===null
+  && M.previewDecision({...planEnvelope,swapped_out:10})===null
+  && M.previewDecision({...planEnvelope,actions:[{}]})===null
+  && M.previewDecision({...planEnvelope,observe_only:"true"})===null);
+const limitedTargets = Array.from({length:32},(_,i)=>({label:"Target "+i,kind:"cache",requested_bytes:1}));
+check("bounded truncated plan accepts count but no fabricated target values",
+  M.decisionInfo({...plannedDecision,requested_bytes:40,planned_bytes:40,target_count:40,targets:limitedTargets}).targetCount===40
+  && M.decisionInfo({...plannedDecision,requested_bytes:40,planned_bytes:40,target_count:32,targets:limitedTargets})===null
+  && M.decisionInfo({...plannedDecision,requested_bytes:32,planned_bytes:32,target_count:40,targets:limitedTargets})===null);
+check("observation confirms only installed version and coherent no-write decision",
+  M.confirmedObservationMode({version:"1.0.0",checked_at:planTime,observe_only:true,decision:plannedDecision,relief:{acted:false,freed:0}},"1.0.0")==="observe"
+  && M.confirmedObservationMode({version:"1.0.0",checked_at:planTime,observe_only:true,decision:plannedDecision,relief:{acted:false,freed:0}},"2.0.0")==="unknown"
+  && M.confirmedObservationMode({version:"1.0.0",checked_at:planTime,observe_only:true,decision:{...plannedDecision,mode:"active"},relief:{acted:false,freed:0}},"1.0.0")==="unknown"
+  && M.confirmedObservationMode({version:"1.0.0",checked_at:planTime,observe_only:true,decision:plannedDecision,relief:{acted:true,freed:1}},"1.0.0")==="unknown");
+check("decision labels are friendly and duplicate block reasons suppressed",
+  M.decisionReasonLabel("no pressure (state=ok, free=37.5%)")==="No memory pressure was detected."
+  && /configured target 18%/.test(M.decisionReasonLabel("state=ok, free=37.5%, target=18%"))
+  && /zram/.test(M.decisionReasonLabel("no-zram-room"))
+  && M.decisionInfo({...plannedDecision,reason:"paused",blocked_reason:"paused"}).blockedLabel===""
+  && M.decisionReasonLabel("unknown future reason")==="unknown future reason");
+check("valid zero plan does not fabricate a target",
+  M.decisionInfo({...plannedDecision,requested_bytes:0,planned_bytes:0,target_count:0,targets:[]})!==null);
 check("sessionImpactRow formats totals and age without attributing a pass to one app",
   impact !== null && /Saved 1\.46 GB/.test(impact.text) && /6 actions/.test(impact.text)
   && /210 MB reclaimed 3 min ago/.test(impact.text) && !/Chromium/.test(impact.text),
@@ -623,7 +669,7 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
         depth--;
         if (depth === 0) {
           return src.slice(start, i + 1)
-            .replace(/\(([^)]*)\)\s*:\s*\w+/, (_, args) => "(" + args.replace(/:\s*\w+/g, "") + ")");
+            .replace(/^(function\s+\w+\()([^)]*)\)\s*:\s*\w+/, (_, prefix, args) => prefix + args.replace(/:\s*\w+/g, "") + ")");
         }
       }
     }
@@ -649,7 +695,7 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
 
   function makeServiceHarness() {
     const makeProc = () => ({ running: false, command: [], spawns: 0, onExited: null });
-    const makeTimer = () => ({ restarted: 0, restart() { this.restarted++; } });
+    const makeTimer = () => ({ restarted: 0, stopped: 0, restart() { this.restarted++; }, stop() { this.stopped++; } });
     const ctx = {
       Model: M,
       Date, Math, Number, String, JSON, Boolean, parseInt, isFinite, NaN,
@@ -661,6 +707,8 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
       pauseRead: makeProc(),
       versionRestart: makeProc(),
       actionDoneTimer: makeTimer(),
+      actionFinalizeTimer: makeTimer(),
+      observationConfirmTimer: makeTimer(),
       daemonCheckTimer: makeTimer(),
       postStartRefreshTimer: makeTimer(),
       protectRefreshTimer: makeTimer(),
@@ -680,6 +728,17 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
         busy: false,
         activeAction: "",
         lastResult: "",
+        observationMode: "unknown",
+        observationHeartbeat: 0,
+        observationSeenStamp: 0,
+        observationPending: false,
+        observationExpected: false,
+        observationCommandConfirmed: false,
+        observationFloor: 0,
+        pendingActionResult: null,
+        actionOutputDone: false,
+        actionExitCode: null,
+        previewDecision: null,
         daemonUp: false,
         pausedByUser: false,
         pauseKnown: true,
@@ -704,7 +763,7 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
         listVerb: "release"
       }
     };
-    for (const k of ["manifestReader", "stateReader", "protectProc", "daemonCtlProc", "pauseRead", "versionRestart"]) {
+    for (const k of ["manifestReader", "stateReader", "actionProc", "protectProc", "daemonCtlProc", "pauseRead", "versionRestart"]) {
       let running = false;
       Object.defineProperty(ctx[k], "running", {
         get() { return running; },
@@ -713,7 +772,11 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
     }
     vm.createContext(ctx);
     const fnNames = [
-      "function refresh()", "function applySnapshot(", "function considerVersionRestart()",
+      "function refresh()", "function applySnapshot(", "function _applyObservationSnapshot(",
+      "function _expireObservation()", "function _startAction(", "function _finishAction(",
+      "function _collectAction(", "function _recordActionExit(", "function _maybeFinishAction()",
+      "function setObservationMode(", "function preview(", "function relieve()", "function sweep()",
+      "function considerVersionRestart()",
       "function refreshManifest()", "function applyManifest(", "function protect(",
       "function unprotect(", "function _parseMinutesArg(", "function _requestCtl(",
       "function _beginCtl(", "function _controlFailed(", "function snoozeDaemon(", "function pauseDaemon()",
@@ -733,6 +796,111 @@ console.log("\n== Service.qml behavioral harness (B-06, B-07, D-22, F2, F3) ==")
     return ctx;
   }
 
+  // Mode acknowledgement is distinct from a fresh daemon reading. Execute
+  // the actual Service methods extracted above, with synthetic processes only.
+  const obs = makeServiceHarness();
+  const osvc = obs.root;
+  const nowObs = Date.now()/1000;
+  const modeFrame=(stamp,observe,overrides={})=>({checked_at:stamp,version:"1.0.0",observe_only:observe,
+    decision:{...plannedDecision,mode:observe?"observe":"active",checked_at:stamp},relief:{acted:false,freed:0},...overrides});
+  osvc.daemonUp = true;
+  osvc.diskVersion = "1.0.0";
+  osvc._applyObservationSnapshot(modeFrame(nowObs-2,false),nowObs);
+  check("fresh explicit active mode accepted", osvc.observationMode==="active");
+  osvc.setObservationMode(true);
+  check("mode command uses explicit on argv and mode stays unconfirmed",
+    obs.actionProc.command.slice(-2).join(" ")==="--observe-only on"
+    && osvc.observationPending && osvc.observationMode==="unknown");
+  const commandCount=obs.actionProc.spawns;
+  osvc.relieve(); osvc.setObservationMode(false);
+  check("pending mode gates reclaim and second toggle", obs.actionProc.spawns===commandCount);
+  osvc._applyObservationSnapshot(modeFrame(nowObs-1,true),nowObs);
+  check("matching early frame cannot confirm pending CLI",osvc.observationPending);
+  obs.actionProc.running=false;
+  osvc._recordActionExit(0);
+  check("process exit alone cannot confirm mode",osvc.busy && osvc.observationPending);
+  osvc._collectAction('{"observe_only":true}');
+  check("durable config receipt still waits for daemon",osvc.observationPending
+    && osvc.observationCommandConfirmed && osvc.observationMode==="unknown");
+  const floor=osvc.observationFloor;
+  osvc._applyObservationSnapshot(modeFrame(floor-0.1,true),floor+1);
+  check("late older matching frame cannot confirm",osvc.observationPending);
+  osvc._applyObservationSnapshot(modeFrame(floor+0.1,false),floor+1);
+  check("fresh mismatched frame cannot confirm",osvc.observationPending);
+  osvc._applyObservationSnapshot(modeFrame(floor+0.2,true),floor+1);
+  check("new matching frame confirms observation",!osvc.observationPending && osvc.observationMode==="observe");
+  osvc._applyObservationSnapshot(modeFrame(floor+0.15,false),floor+1);
+  check("stale active frame cannot roll back observed mode",osvc.observationMode==="observe");
+  osvc.relieve();
+  check("observe relieve dispatches only read-only plan",obs.actionProc.command.slice(-2).join(" ")==="--plan --relieve");
+  obs.actionProc.running=false;
+  osvc._collectAction(JSON.stringify(planEnvelope));
+  osvc._recordActionExit(0);
+  check("preview successful result has planned bytes and no gain",
+    osvc.previewDecision && osvc.previewDecision.plannedBytes===256*1048576
+    && /planned/.test(osvc.lastResult) && !/freed/.test(osvc.lastResult));
+  osvc.sweep();
+  check("observe sweep dispatches read-only cache plan",obs.actionProc.command.slice(-2).join(" ")==="--plan --sweep-cache");
+  obs.actionProc.running=false;
+  osvc._collectAction(JSON.stringify({...planEnvelope,freed:1}));
+  osvc._recordActionExit(0);
+  check("invalid preview rejected",osvc.previewDecision===null && /valid reclaim preview/.test(osvc.lastError));
+  osvc.setObservationMode(false);
+  check("explicit durable off argv",obs.actionProc.command.slice(-2).join(" ")==="--observe-only off");
+  obs.actionProc.running=false; osvc._collectAction('{"observe_only":true}'); osvc._recordActionExit(0);
+  check("wrong mode acknowledgement fails closed",osvc.observationMode==="unknown" && !osvc.observationPending);
+  osvc.relieve();
+  check("unknown mode cannot dispatch actual reclaim",obs.actionProc.command.slice(-2).join(" ")==="--plan --relieve");
+  function awaitingMode() {
+    const h=makeServiceHarness(), r=h.root, t=Date.now()/1000;
+    r.daemonUp=true; r.diskVersion="1.0.0";
+    r._applyObservationSnapshot(modeFrame(t-2,false),t);
+    r.setObservationMode(true);
+    return {h,r,t};
+  }
+  function ackMode(h,r) {
+    h.actionProc.running=false;
+    r._collectAction('{"observe_only":true}'); r._recordActionExit(0);
+  }
+  const beforeToggle=makeServiceHarness(), bt=beforeToggle.root, tb=Date.now()/1000;
+  bt.daemonUp=true; bt.diskVersion="1.0.0";
+  bt._applyObservationSnapshot(modeFrame(tb-1,false),tb);
+  bt._applyObservationSnapshot(modeFrame(tb+2,true),tb);
+  bt.setObservationMode(true);
+  check("future frame seen before mode request makes the current mode unconfirmed",
+    bt.observationMode==="unknown" && beforeToggle.actionProc.spawns===0);
+  bt._applyObservationSnapshot(modeFrame(tb+2,true),tb+3);
+  check("same future frame cannot become authoritative after wall clock catches up",bt.observationMode==="unknown");
+  let q=awaitingMode(), future=q.t+2;
+  q.r._applyObservationSnapshot(modeFrame(future,true),q.t);
+  ackMode(q.h,q.r);
+  q.r._applyObservationSnapshot(modeFrame(future,true),future+1);
+  check("future frame seen before ACK cannot confirm when its timestamp is replayed",q.r.observationPending && q.r.observationMode==="unknown");
+  q.r._applyObservationSnapshot(modeFrame(future+2,true),future+3);
+  check("strictly newer valid frame can confirm after future frame",q.r.observationMode==="observe" && !q.r.observationPending);
+  q=awaitingMode(); ackMode(q.h,q.r); future=q.r.observationFloor+2;
+  q.r._applyObservationSnapshot(modeFrame(future,true),future-1);
+  q.r._applyObservationSnapshot(modeFrame(future,true),future+1);
+  check("future frame seen after ACK cannot confirm on replay",q.r.observationPending && q.r.observationMode==="unknown");
+  q=awaitingMode();ackMode(q.h,q.r);
+  let t=q.r.observationFloor+1;
+  q.r._applyObservationSnapshot(modeFrame(t,true,{version:"0.9.0"}),t+1);
+  check("older daemon version cannot confirm observation",q.r.observationPending && q.r.observationMode==="unknown");
+  t+=1;
+  q.r._applyObservationSnapshot(modeFrame(t,true,{decision:{...plannedDecision,mode:"active"}}),t+1);
+  check("contradictory flag/decision cannot confirm observation",q.r.observationPending && q.r.observationMode==="unknown");
+  t+=1;
+  q.r._applyObservationSnapshot(modeFrame(t,true,{relief:{acted:true,freed:1}}),t+1);
+  check("contradictory actual reclaim cannot confirm observation",q.r.observationPending && q.r.observationMode==="unknown");
+  t+=1;
+  q.r._applyObservationSnapshot(modeFrame(t,true,{decision:{...plannedDecision,mode:"observe",checked_at:q.r.observationFloor-1}}),t+1);
+  check("new heartbeat with stale decision cannot confirm observation",q.r.observationPending && q.r.observationMode==="unknown");
+  t+=1;
+  q.r._applyObservationSnapshot(modeFrame(t,true,{decision:{...plannedDecision,mode:"observe",checked_at:t+2}}),t+1);
+  check("new heartbeat with future decision cannot confirm observation",q.r.observationPending && q.r.observationMode==="unknown");
+  t+=1;
+  q.r._applyObservationSnapshot(modeFrame(t,true),t+1);
+  check("new coherent installed-version zero-write snapshot confirms",q.r.observationMode==="observe" && !q.r.observationPending);
   // D-22: IpcHandler.status() before load never omits fields or reports 57-year age
   const h1 = makeServiceHarness();
   const stUnloaded = JSON.parse(h1.root.status());
