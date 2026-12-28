@@ -70,6 +70,10 @@ Item {
   property bool daemonUp: false
   property bool pausedByUser: false
   property bool pauseKnown: false
+  // A startup marker is newer authority than an old unpaused snapshot.
+  property double startupPauseGuard: 0
+  // Monotonic frame watermark prevents clock catch-up from making a replay new.
+  property double maxObservedHeartbeat: 0
   property bool versionRestarted: false
   // Wall-clock of the last snapshot the daemon published.
   property double lastHeartbeat: 0
@@ -124,8 +128,10 @@ Item {
     var nowSec = Date.now() / 1000
     // checked_at is the daemon's own clock at the moment it measured, so a
     // stale file shows a stale timestamp no matter when we read it.
-    if (isFinite(Number(parsed.checked_at)) && Number(parsed.checked_at) > 0) {
-      root.lastHeartbeat = Number(parsed.checked_at)
+    var priorHeartbeatMax = root.maxObservedHeartbeat || 0
+    if (typeof parsed.checked_at === "number" && isFinite(parsed.checked_at) && parsed.checked_at > 0) {
+      root.lastHeartbeat = parsed.checked_at
+      root.maxObservedHeartbeat = Math.max(priorHeartbeatMax, parsed.checked_at)
       if (root.startFailed && parsed.paused !== true
           && root.lastHeartbeat > (root.failedMinHeartbeat || 0)
           && root.lastHeartbeat <= nowSec + 0.001) {
@@ -135,9 +141,14 @@ Item {
     // F2: sync pause/snooze fields published by the daemon only when no
     // lifecycle transition is in flight and this read did not start before the
     // latest control request.
+    var authoritativePause = typeof parsed.checked_at === "number"
+      && isFinite(parsed.checked_at) && parsed.checked_at > Math.max(root.startupPauseGuard, priorHeartbeatMax)
+      && parsed.checked_at <= nowSec + 0.001
     if (!root.daemonCtlBusy && root.queuedCtl === null
         && (root.stateReadStartedAt || 0) >= (root.lastCtlAt || 0)
-        && typeof parsed.paused === "boolean") {
+        && typeof parsed.paused === "boolean"
+        && (root.startupPauseGuard <= 0 || parsed.paused === true || authoritativePause)) {
+      if (parsed.paused === false && authoritativePause) root.startupPauseGuard = 0
       var ps = Model.parsePauseState(parsed, nowSec)
       root.pausedByUser = ps.paused
       root.snoozed = ps.paused
@@ -152,9 +163,14 @@ Item {
   // version on disk now. They differ after `omarchy plugin update` until the
   // unit is restarted. One restart per shell start: the flag is not cleared.
   function considerVersionRestart() {
-    var running = root.snapshot && root.snapshot.version ? String(root.snapshot.version) : ""
-    if (running && root.diskVersion && running !== root.diskVersion
-        && !root.pausedByUser && !root.versionRestarted) {
+    var running = root.snapshot && typeof root.snapshot.version === "string" ? root.snapshot.version : ""
+    // Version mismatch may control a real service. Refuse malformed or unknown
+    // tokens instead of coercing an object into a spurious version.
+    var versionPattern = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/
+    if (versionPattern.test(running) && versionPattern.test(root.diskVersion) && running !== root.diskVersion
+        && root.pauseKnown && root.startupPauseGuard <= 0 && !root.pausedByUser && !root.snoozed
+        && !root.daemonCtlBusy && root.queuedCtl === null
+        && !root.versionRestarted) {
       root.versionRestarted = true
       root.lastError = "Restarting protection so it matches this version"
       if (!versionRestart.running) {
@@ -179,8 +195,9 @@ Item {
     } catch (e) {
       return
     }
-    if (!parsed || !parsed.version) return
-    root.diskVersion = String(parsed.version)
+    if (!parsed || typeof parsed.version !== "string"
+        || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(parsed.version)) return
+    root.diskVersion = parsed.version
     root.considerVersionRestart()
   }
 
@@ -260,7 +277,7 @@ Item {
       root.snoozed = false
       root.snoozeRemaining = 0
     }
-    if (root.daemonCtlBusy || daemonCtlProc.running) {
+    if (root.daemonCtlBusy || daemonCtlProc.running || versionRestart.running) {
       root.queuedCtl = req
       return
     }
@@ -280,6 +297,31 @@ Item {
       daemonCtlProc.command = [root.pythonBin, root.helperPath, "--resume"]
       daemonCtlProc.running = true
     }
+  }
+
+  function _controlFailed(message) {
+    root.daemonCtlBusy = false
+    root.ctlStep = ""
+    root.lastError = message
+    // Discard optimistic pause/resume feedback; refresh the read-only snapshot.
+    // With no confirmed pause state, do not label protection active.
+    if (root.startupPauseGuard > 0) {
+      root.pausedByUser = true
+      root.snoozed = true
+    } else if (root.snapshot && typeof root.snapshot.paused === "boolean") {
+      var ps = Model.parsePauseState(root.snapshot, Date.now() / 1000)
+      root.pausedByUser = ps.paused
+      root.snoozed = ps.paused
+      root.snoozeRemaining = ps.remaining
+    } else {
+      root.pausedByUser = false
+      root.snoozed = false
+      root.snoozeRemaining = 0
+      root.lastHeartbeat = 0
+    }
+    root.daemonActive()
+    root.refresh()
+    daemonCheckTimer.restart()
   }
 
   function snoozeDaemon(minutes) {
@@ -461,8 +503,10 @@ Item {
           root.lastError = ""
           root.refresh()
           daemonCheckTimer.restart()
-        } else {
-          // Fallback for pre-v1.2 helper without --pause: write paused-by-user
+        } else if (exitCode === 2 && root.ctlPauseArg === "indefinite") {
+          // Fallback only for a legacy helper not supporting --pause at all.
+          // A failed timed snooze must not become an indefinite stop.
+          // Write paused-by-user
           // safely via argv (no shell interpolation) and stop the unit.
           root.snoozeRemaining = 0
           root.ctlStep = "pause-fallback-flag"
@@ -470,6 +514,8 @@ Item {
             "import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True, exist_ok=True); p.write_text('1\\n', encoding='utf-8')",
             root.pauseFlagPath]
           daemonCtlProc.running = true
+        } else {
+          root._controlFailed("Could not pause protection")
         }
         return
       }
@@ -502,11 +548,13 @@ Item {
           root.ctlStep = "resume-start"
           daemonCtlProc.command = ["systemctl", "--user", "start", root.unitName]
           daemonCtlProc.running = true
-        } else {
-          // Fallback for pre-v1.2 helper without --resume.
+        } else if (exitCode === 2) {
+          // Only a legacy helper without --resume may need this compatibility step.
           root.ctlStep = "resume-fallback-clear"
           daemonCtlProc.command = ["rm", "-f", "--", root.pauseFlagPath]
           daemonCtlProc.running = true
+        } else {
+          root._controlFailed("Could not resume protection")
         }
         return
       }
@@ -535,6 +583,7 @@ Item {
           root.lastError = "Could not start the ram-keeper daemon"
         } else {
           root.startFailed = false
+          root.startupPauseGuard = 0
           root.lastError = ""
           root.refresh()
           postStartRefreshTimer.restart()
@@ -553,10 +602,15 @@ Item {
     onExited: function(code) {
       root.pauseKnown = true
       if ((root.lastCtlAt || 0) > 0 || root.daemonCtlBusy || root.queuedCtl !== null
-          || (root.loaded && root.snapshot && typeof root.snapshot.paused === "boolean")) {
+          || (code !== 0 && root.loaded && root.snapshot && typeof root.snapshot.paused === "boolean")) {
         root.daemonActive()
         return
       }
+      // In-flight snapshot reads may repeatedly deliver a pre-pause report.
+      // A later explicit resume or a daemon heartbeat published after this
+      // marker check is necessary to supersede it.
+      root.startupPauseGuard = (code === 0)
+        ? Math.max(Date.now() / 1000, root.maxObservedHeartbeat || 0) : 0
       root.pausedByUser = (code === 0)
       root.snoozed = (code === 0)
       root.daemonActive()
@@ -567,6 +621,12 @@ Item {
   Process {
     id: versionRestart
     onExited: function(exitCode) {
+      if (root.queuedCtl !== null) {
+        var nextReq = root.queuedCtl
+        root.queuedCtl = null
+        root._beginCtl(nextReq)
+        return
+      }
       if (exitCode !== 0) {
         root.lastError = "Could not restart protection for this version"
       } else {

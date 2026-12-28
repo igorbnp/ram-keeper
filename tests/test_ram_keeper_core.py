@@ -988,48 +988,27 @@ class TestZramRatio:
         assert result > 0
 
     def test_fallback_on_error(self):
-        """Should return 3.0 fallback on error."""
+        """Unknown compression supplies no optimistic savings."""
         with patch("pathlib.Path.read_text", side_effect=OSError):
             result = rk.Steward.zram_ratio()
-            assert result == 3.0
+            assert result == 1.0
 
-    def test_parses_mm_stat(self, tmp_path, monkeypatch):
-        """Should parse /sys/block/zram0/mm_stat correctly.
-
-        zram_ratio() scans Path('/sys/block').iterdir() for zram* entries,
-        then reads mm_stat.  On Windows we cannot safely mock Path; instead
-        we build the tree and use a closure to redirect the top-level
-        iterdir inside the static method.
-        """
+    def test_parses_live_reader_and_uses_least_favorable_measured_ratio(self, tmp_path):
+        # Drive the installed reader against real fixture files. Reimplementing
+        # zram_ratio inside the test only proves the test's own arithmetic.
         sys_block = tmp_path / "sys_block"
-        zram0 = sys_block / "zram0"
-        zram0.mkdir(parents=True)
-        # mm_stat fields: orig_data_size compr_data_size mem_used_total ...
-        (zram0 / "mm_stat").write_text("1000000 200000 250000\n")
-
-        # Replace zram_ratio entirely with one that reads our temp tree
-        @staticmethod
-        def _patched_zram_ratio():
-            best = 0.0
-            for entry in sys_block.iterdir():
-                if not entry.name.startswith("zram"):
-                    continue
-                try:
-                    fields = (entry / "mm_stat").read_text().split()
-                    orig = int(fields[0])
-                    mem_used = int(fields[2])
-                    if orig > 0 and mem_used > 0:
-                        ratio = orig / mem_used
-                        if ratio > best:
-                            best = ratio
-                except (OSError, IndexError, ValueError):
-                    continue
-            return best if best > 0 else 3.0
-
-        monkeypatch.setattr(rk.Steward, "zram_ratio", _patched_zram_ratio)
-        result = rk.Steward.zram_ratio()
-        # 1000000 / 250000 (mem_used_total = fields[2])
-        assert result == 4.0
+        for name, stats in (("zram0", "1000000 200000 250000\n"),
+                            ("zram1", "1000000 600000 800000\n"),
+                            ("zram-old", "1000000 10000 10000\n")):
+            entry = sys_block / name
+            entry.mkdir(parents=True)
+            (entry / "mm_stat").write_text(stats)
+        rows = list(sys_block.iterdir())
+        with patch("pathlib.Path.iterdir", return_value=iter(rows)):
+            assert rk.Steward.zram_ratio() == 1.25
+        (sys_block / "zram1" / "mm_stat").write_text("bad reading")
+        with patch("pathlib.Path.iterdir", return_value=iter(rows)):
+            assert rk.Steward.zram_ratio() == 1.0
 
 
 # ---------------------------------------------------------------------------

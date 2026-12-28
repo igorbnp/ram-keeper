@@ -208,11 +208,14 @@ fi
 [[ -f "$UNIT_SRC" ]] || die "unit not found at $UNIT_SRC"
 
 command -v systemctl >/dev/null || die "systemctl not found"
-[[ -d /sys/fs/cgroup ]] || die "/sys/fs/cgroup missing — this needs cgroup v2"
+# Match the helper's explicit cgroup-root override; production still defaults
+# to /sys/fs/cgroup. This also allows CI to test the real installer with stubs.
+CGROUP_ROOT="${RAM_KEEPER_CGROUP_ROOT:-/sys/fs/cgroup}"
+[[ -d "$CGROUP_ROOT" ]] || die "$CGROUP_ROOT missing — this needs cgroup v2"
 
 # cgroup v2 unified hierarchy, not a v1 hybrid.
-stat -fc %T /sys/fs/cgroup 2>/dev/null | grep -q cgroup2fs \
-  || die "cgroup v2 is required (found: $(stat -fc %T /sys/fs/cgroup 2>/dev/null))"
+stat -fc %T "$CGROUP_ROOT" 2>/dev/null | grep -q cgroup2fs \
+  || die "cgroup v2 is required (found: $(stat -fc %T "$CGROUP_ROOT" 2>/dev/null))"
 
 PYTHON=""
 for candidate in "${RAM_KEEPER_PYTHON:-}" /usr/bin/python3 \
@@ -305,7 +308,7 @@ ZRAM_ALGO="$(cat /sys/block/zram0/comp_algorithm 2>/dev/null | tr -d '\n' | grep
 if [[ -n "$ZRAM_ALGO" ]]; then
   ok "zram0 present, compression: $ZRAM_ALGO"
 else
-  warn "no zram0 found — anon memory will go to disk swap, which is much slower"
+  warn "no zram0 found — RAM Keeper skips anonymous reclaim without verified zram headroom"
 fi
 
 if [[ -e /sys/block/zram0 ]]; then
@@ -325,12 +328,12 @@ fi
 if systemctl is-active --quiet systemd-oomd; then
   ok "systemd-oomd is the safety net (it decides what gets killed)"
 else
-  warn "systemd-oomd is not active — nothing will rescue the desktop if memory runs out"
+  warn "systemd-oomd is not active — early pressure-based termination is unavailable; kernel OOM handling still applies"
 fi
 
 SWAPPINESS="$(cat /proc/sys/vm/swappiness 2>/dev/null || echo '?')"
 if [[ "$SWAPPINESS" != "?" && "$SWAPPINESS" -lt 60 ]] 2>/dev/null; then
-  warn "vm.swappiness=$SWAPPINESS is low for a zram machine; 150 keeps swap traffic in RAM"
+  warn "vm.swappiness=$SWAPPINESS is low; swap destination still depends on priority and available space"
 fi
 
 # --------------------------------------------------------------------------
@@ -362,6 +365,7 @@ if systemctl --user is-active --quiet ram-keeper.service; then
 else
   warn "service did not come up; check: journalctl --user -u ram-keeper -n 40"
   warn "ExecStart resolves to: $(systemctl --user show ram-keeper.service -p ExecStart --value 2>/dev/null)"
+  die "RAM protection is not running; installation is incomplete"
 fi
 
 # The notifier is optional: a machine with no notifications still gets full
@@ -392,14 +396,26 @@ fi
 # Prove it can actually read the machine
 # --------------------------------------------------------------------------
 
-if "$PYTHON" "$PLUGIN_DIR/helper/ram_keeper.py" --once >/dev/null 2>&1; then
-  SNAP="$("$PYTHON" "$PLUGIN_DIR/helper/ram_keeper.py" --once 2>/dev/null)"
-  FREE="$(printf '%s' "$SNAP" | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["free_percent"])' 2>/dev/null || echo '?')"
-  STATE="$(printf '%s' "$SNAP" | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["state"])' 2>/dev/null || echo '?')"
-  ok "memory readable: ${FREE}% free, state=$STATE"
-else
-  warn "the helper could not produce a snapshot — run: $PYTHON $PLUGIN_DIR/helper/ram_keeper.py --once"
+if ! SNAP=$("$PYTHON" "$PLUGIN_DIR/helper/ram_keeper.py" --once 2>/dev/null); then
+  die "the helper could not produce a snapshot; installation is incomplete"
 fi
+if ! READING=$(printf '%s' "$SNAP" | "$PYTHON" -c '
+import json, math, sys
+d = json.load(sys.stdin)
+if not isinstance(d, dict) or d.get("memory_reading_valid") is not True:
+    raise SystemExit(1)
+free, total, state = d.get("free_percent"), d.get("mem_total"), d.get("state")
+if (isinstance(free, bool) or not isinstance(free, (int, float))
+        or not math.isfinite(free) or not 0 <= free <= 100
+        or isinstance(total, bool) or not isinstance(total, (int, float))
+        or not math.isfinite(total) or total <= 0
+        or not isinstance(state, str) or state not in ("ok", "tight", "stalling", "trending", "critical")):
+    raise SystemExit(1)
+print(f"{free} {state}")' 2>/dev/null); then
+  die "helper snapshot did not contain a valid memory reading; installation is incomplete"
+fi
+read -r FREE STATE <<<"$READING"
+ok "memory readable: ${FREE}% free, state=$STATE"
 
 say "plugin folder: $PLUGIN_DIR"
 ok "done. The bar widget appears after 'omarchy restart shell'."

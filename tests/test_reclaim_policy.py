@@ -464,6 +464,234 @@ def test_denied_request_is_not_credited_for_concurrent_release(tmp_path, monkeyp
     assert (action.outcome, action.freed, action.cgroup_freed) == ("denied", 0, 0)
 
 
+def _make_scannable(path, current=512 * MB):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "memory.current").write_text(str(current))
+    (path / "memory.stat").write_text(
+        f"anon {current // 2}\nfile {current // 2}\ninactive_file {current // 2}\n")
+    (path / "memory.reclaim").write_text("untouched")
+    (path / "memory.swap.current").write_text("0")
+    (path / "memory.swap.max").write_text("max")
+    return path
+
+
+def test_nested_protected_units_cannot_expose_their_descendants(tmp_path):
+    root = tmp_path / "tree"
+    for name in ("session-7.scope", "quickshell.service", "protected-app.service", "ordinary.service"):
+        _make_scannable(root / name)
+        _make_scannable(root / name / "worker")
+    groups = {g.path.parent.name: g for g in rk.scan(root, {"protected-app"}, 1)}
+    assert groups["session-7.scope"].inviolable and groups["session-7.scope"].protected
+    assert groups["quickshell.service"].inviolable and groups["quickshell.service"].protected
+    assert groups["protected-app.service"].protected
+    assert not groups["ordinary.service"].protected
+
+
+@pytest.mark.parametrize("change", ["shrink", "replace", "delegated"])
+def test_reclaim_revalidates_live_leaf_and_accounting_before_write(tmp_path, change):
+    root = tmp_path / "tree"
+    path = _make_scannable(root / "app.scope")
+    group, = rk.scan(root, set(), 1)
+    if change == "shrink":
+        (path / "memory.current").write_text(str(32 * MB))
+    elif change == "replace":
+        path.rename(root / "old.scope")
+        _make_scannable(path)
+    else:
+        _make_scannable(path / "new-child.scope")
+    result = steward_with(max_victim_fraction=25).reclaim_from(group, 64 * MB, cache_only=True)
+    assert not result.freed and (path / "memory.reclaim").read_text() == "untouched"
+
+
+def test_valid_live_leaf_still_accepts_bounded_request(tmp_path):
+    path = _make_scannable(tmp_path / "tree" / "app.scope")
+    group, = rk.scan(path.parent, set(), 1)
+    result = steward_with(max_victim_fraction=25).reclaim_from(group, 64 * MB, cache_only=True)
+    assert result.outcome == "ok"
+    assert (path / "memory.reclaim").read_text() == f"{64 * MB} swappiness=0"
+
+
+def test_manual_reclaim_cannot_overlap_another_active_pass(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    first = steward_with(max_reclaim_per_pass=64 * MB)
+    second = steward_with(max_reclaim_per_pass=64 * MB)
+    group = make_group("app-a.scope", current=512 * MB, anon=400 * MB, reclaimable=100 * MB)
+    snap = make_snapshot([group])
+    entered, release = Event(), Event()
+    def blocked(g, amount, cache_only=False):
+        entered.set()
+        if not release.wait(5):
+            raise RuntimeError("test synchronization failed")
+        return rk.Action(g.label, amount, amount, 0, "ok", amount)
+    first.reclaim_from = blocked
+    second.reclaim_from = Recorder()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(first.relieve, snap, True)
+        try:
+            assert entered.wait(3)
+            result = second.relieve(snap, force=True)
+            assert result["acted"] is False
+            assert second.reclaim_from.asks == []
+            assert "busy" in result["reason"]
+        finally:
+            release.set()
+        assert pending.result(timeout=3)["acted"] is True
+
+
+@pytest.mark.parametrize("reading,pressure,expected", [
+    (True, {"available": True, "some_avg60": 0.0, "full_avg10": 0.0, "full_available": True}, 48),
+    (True, {"available": True, "some_avg60": 0.0, "full_avg10": 10.0, "full_available": True}, 0),
+    (True, {"available": False, "some_avg60": 0.0, "full_avg10": 0.0, "full_available": False}, 0),
+    (True, {"available": True, "some_avg60": 0.0, "full_avg10": 0.0, "full_available": False}, 0),
+    (False, {"available": True, "some_avg60": 0.0, "full_avg10": 0.0, "full_available": True}, 0),
+])
+def test_published_anon_budget_uses_same_eligibility_as_the_pass(
+        monkeypatch, reading, pressure, expected):
+    st = steward_with(cache_first=False)
+    monkeypatch.setattr(rk, "meminfo", lambda: (
+        {"MemTotal": 8192 * MB, "MemAvailable": 128 * MB} if reading else {}))
+    monkeypatch.setattr(rk, "psi", lambda *_: pressure)
+    monkeypatch.setattr(rk, "zram_stats", lambda: {"devices": [
+        {"ram_backed": True, "size": 112 * MB, "used": 0}]})
+    monkeypatch.setattr(rk, "scan", lambda *_:
+                        [rk.Cgroup(Path("/tmp/fake-a"), "app-a.scope", "scope", "a",
+                                   current=512 * MB, anon=400 * MB)])
+    st.reclaim_from = Recorder()
+    snap = st.snapshot()
+    assert snap["anon_reclaim_budget_bytes"] == expected * MB
+    st.relieve(snap, force=True)
+    assert sum(amount for _, amount in st.reclaim_from.asks) == expected * MB
+
+
+def test_resume_reports_unlink_failure_instead_of_false_success(tmp_path, monkeypatch):
+    pause = rk.state_dir() / "pause.json"
+    pause.parent.mkdir(parents=True, exist_ok=True)
+    pause.write_text('{"paused_until": null}')
+    real_unlink = Path.unlink
+    def fail(path, *args, **kwargs):
+        if path == pause:
+            raise PermissionError("filesystem refused")
+        return real_unlink(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", fail)
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    with pytest.raises(PermissionError):
+        rk.resume_daemon()
+    assert pause.exists()
+
+
+def test_expiry_cannot_delete_a_concurrently_requested_new_pause(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    path = rk.state_dir() / "pause.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"paused_until": 1}')
+    read_old, done = Event(), Event()
+    real_read = rk._read_regular_bytes
+    def read(p, *args, **kwargs):
+        value = real_read(p, *args, **kwargs)
+        if p == path and not read_old.is_set():
+            read_old.set()
+            # Without serialization the new request finishes before expiry
+            # unlinks the stale path. Inside the lock it must wait.
+            done.wait(0.3)
+        return value
+    monkeypatch.setattr(rk, "_read_regular_bytes", read)
+    def renew():
+        assert read_old.wait(3)
+        try:
+            return rk.pause_daemon()
+        finally:
+            done.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        renewed = pool.submit(renew)
+        steward_with()._check_pause()
+        assert renewed.result(timeout=3)["paused"]
+    assert path.exists()
+    assert json.loads(path.read_text())["paused_until"] is None
+
+
+@pytest.mark.parametrize("live_swap,full_psi,expect_write", [
+    (True, 0.0, True), (False, 0.0, False), (True, 10.0, False), (True, None, False),
+])
+def test_anon_rechecks_live_swap_and_psi_after_sampling(
+        tmp_path, monkeypatch, live_swap, full_psi, expect_write):
+    path = _make_scannable(tmp_path / "tree" / "app.scope")
+    group, = rk.scan(path.parent, set(), 1)
+    # The pass had sampled ample room earlier; the kernel readings may have
+    # changed during prior cache operations or other application activity.
+    monkeypatch.setattr(rk, "zram_stats", lambda: {"devices": [
+        {"ram_backed": True, "size": (512 if live_swap else 64) * MB, "used": 0}]})
+    monkeypatch.setattr(rk, "psi", lambda *_: {
+        "available": True, "full_available": full_psi is not None,
+        "full_avg10": full_psi})
+    steward_with(max_victim_fraction=25).reclaim_from(group, 64 * MB)
+    assert (path / "memory.reclaim").read_text() == (
+        str(64 * MB) if expect_write else "untouched")
+
+
+def test_unreadable_swap_sample_does_not_credit_unverified_ram(tmp_path, monkeypatch):
+    path, group = _fake_cgroup(tmp_path, current=300 * MB, with_reclaim_file=True)
+    def settle(_self):
+        (path / "memory.current").write_text(str(200 * MB))
+        (path / "memory.swap.current").write_text("unreadable")
+    monkeypatch.setattr(rk.Steward, "_settle", settle)
+    action = steward_with().reclaim_from(group, 100 * MB)
+    assert (action.outcome, action.freed) == ("accounting-unavailable-after-write", 0)
+
+
+def test_session_stats_empty_label_clears_prior_target():
+    ss = rk.SessionStats()
+    ss.record(MB, "Previous app")
+    ss.record(2 * MB, "")
+    assert ss.last_relief_label == ""
+    assert ss.last_relief_bytes == 2 * MB
+
+
+def test_new_pause_during_sampling_blocks_the_first_automatic_reclaim(monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    st = steward_with(max_reclaim_per_pass=256 * MB)
+    st.reclaim_from = Recorder()
+    g = make_group("app-a.scope", 1024 * MB, anon=400 * MB, reclaimable=256 * MB)
+    def sampling():
+        rk.pause_daemon()
+        return make_snapshot([g])
+    st.snapshot = sampling
+    st.supervise_once()
+    assert not st.reclaim_from.asks
+
+
+def test_new_pause_between_requests_stops_auto_pass_but_explicit_manual_still_works(monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    st = steward_with(max_reclaim_per_pass=256 * MB, max_victim_fraction=5)
+    groups = [make_group(f"app-{i}.scope", 1024 * MB, anon=400 * MB, reclaimable=256 * MB)
+              for i in range(2)]
+    calls = []
+    def first_pauses(group, amount, cache_only=False):
+        calls.append(group.name)
+        rk.pause_daemon()
+        return rk.Action(group.label, amount, amount, 0, "ok", amount)
+    st.reclaim_from = first_pauses
+    result = st.relieve(make_snapshot(groups))
+    assert len(calls) == 1 and result["acted"]
+    manual = steward_with(max_reclaim_per_pass=256 * MB)
+    manual.reclaim_from = Recorder()
+    assert manual.relieve(make_snapshot(groups), force=True)["acted"]
+    assert manual.reclaim_from.asks
+
+
+def test_newly_protected_unit_is_rechecked_after_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    path = _make_scannable(tmp_path / "tree" / "app-garden.scope")
+    group, = rk.scan(path.parent, set(), 1)
+    st = steward_with(max_victim_fraction=25)
+    rk.add_never_reclaim("app-garden.scope")
+    result = st.reclaim_from(group, 64 * MB, cache_only=True)
+    assert result.outcome == "target-changed"
+    assert (path / "memory.reclaim").read_text() == "untouched"
+
+
 def test_unreadable_after_value_is_not_treated_as_zero(tmp_path, monkeypatch):
     """A real 0 after a reclaim is meaningful; an unreadable file is not."""
     steward = steward_with()

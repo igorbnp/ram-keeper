@@ -8,12 +8,24 @@
 // Units and formatting
 // ---------------------------------------------------------------------------
 
+// Only JSON scalar numbers/strings may be converted. Arbitrary objects can
+// shadow toString/valueOf and throw, even when the input is syntactically valid.
+function numericScalar(value) {
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && value.trim() !== "") return Number(value);
+  return NaN;
+}
+
+function plainLabel(value, fallback) {
+  return typeof value === "string" && value !== "" ? value : fallback;
+}
+
 function safeNonNeg(value) {
   if (value === null || value === undefined || typeof value === "boolean"
       || typeof value === "object") {
     return 0;
   }
-  var n = Number(value);
+  var n = numericScalar(value);
   return (isFinite(n) && n > 0) ? n : 0;
 }
 
@@ -23,7 +35,7 @@ function formatBytes(bytes) {
       || (typeof bytes === "string" && bytes.trim() === "")) {
     return "0 MB";
   }
-  var n = Number(bytes);
+  var n = numericScalar(bytes);
   if (!isFinite(n) || n < 0) return "0 MB";
   if (n < 1024) {
     var b = Math.round(n);
@@ -69,11 +81,11 @@ function memoryParts(snapshot) {
       || snapshot.memory_breakdown_valid === false) {
     return null;
   }
-  var total = Number(snapshot.mem_total);
+  var total = numericScalar(snapshot.mem_total);
   if (!isFinite(total) || total <= 0) return null;
   var used = Math.min(total, safeNonNeg(snapshot.mem_used));
   var cached = Math.min(total, safeNonNeg(snapshot.cached));
-  var apps = Number(snapshot.anon_and_kernel);
+  var apps = numericScalar(snapshot.anon_and_kernel);
   if (!isFinite(apps) || apps < 0 || snapshot.anon_and_kernel === null
       || typeof snapshot.anon_and_kernel === "boolean") {
     apps = Math.max(0, Math.min(used - cached, used));
@@ -113,8 +125,8 @@ function stateLabel(state) {
     case "tight": return "Low";
     case "stalling": return "Stalling";
     case "trending": return "Watching";
-    case "unknown": return "No reading";
-    default: return "Healthy";
+    case "ok": return "Healthy";
+    default: return "No reading";
   }
 }
 
@@ -122,7 +134,8 @@ function stateLabel(state) {
 // as "Healthy": an unreadable signal that claims all-clear is worse than no
 // signal at all, because the user stops looking.
 function isUnknown(state) {
-  return state === "unknown";
+  return state !== "ok" && state !== "critical" && state !== "tight"
+    && state !== "stalling" && state !== "trending";
 }
 
 function stateGlyph(state) {
@@ -131,8 +144,9 @@ function stateGlyph(state) {
     case "tight": return "󰗚";      // gauge
     case "stalling": return "󰅜";   // history / clock
     case "trending": return "󰔡";   // trending down
-    case "unknown": return "󰋗";   // question, not the critical slash
-    default: return "󰍛";           // memory
+    case "unknown": return "󰋗";   // question, not an all-clear
+    case "ok": return "󰍛";        // memory
+    default: return "󰋗";
   }
 }
 
@@ -142,7 +156,7 @@ function isUrgent(state) {
 
 function isWarning(state) {
   return state === "tight" || state === "stalling" || state === "trending"
-    || state === "unknown";
+    || isUnknown(state);
 }
 
 // ---------------------------------------------------------------------------
@@ -154,7 +168,7 @@ function isWarning(state) {
 // before the line is crossed.
 function forecastRow(forecast) {
   if (!forecast || typeof forecast !== "object" || Array.isArray(forecast)) return null;
-  var rate = Number(forecast.rate_bytes_per_sec);
+  var rate = numericScalar(forecast.rate_bytes_per_sec);
   if (!isFinite(rate)) rate = 0;
   var horizon = safeNonNeg(forecast.horizon_seconds);
   var conf = safeNonNeg(forecast.confidence);
@@ -205,7 +219,7 @@ function forecastForSnapshot(snapshot) {
 // Humanise a horizon. Seconds matter when they are small — "in 45s" is
 // actionable, "in 0.01 minutes" is noise.
 function horizonLabel(seconds) {
-  var s = Number(seconds);
+  var s = numericScalar(seconds);
   if (!isFinite(s) || s <= 0) return "under a minute";
   if (s < 90) return Math.round(s) + "s";
   if (s < 5400) return Math.round(s / 60) + " min";
@@ -220,30 +234,35 @@ function horizonLabel(seconds) {
 // noise floor, and not already empty. Sorted by what we'd recover, so the
 // panel leads with the process that matters.
 function rowAction(group) {
-  if (!group || group.inviolable === true) return "";
+  if (!group || group.inviolable === true || !plainLabel(group.name, "")) return "";
   if (group.protected === true) return "release";
   return "protect";
 }
 
 function reclaimableGroups(snapshot, limit) {
-  if (!snapshot || !Array.isArray(snapshot.groups)) return [];
+  if (!snapshot || snapshot.state === "unknown" || snapshot.memory_reading_valid === false
+      || !Array.isArray(snapshot.groups)) return [];
   var rows = [];
   for (var i = 0; i < snapshot.groups.length; i++) {
     var g = snapshot.groups[i];
     if (!g || typeof g !== "object") continue;
-    if (g.protected) continue;
-    // swapable:false means MemorySwapMax=0 — the kernel will not move anon
-    // pages to zram, so only file/cache is recoverable.
-    var canSwap = g.swapable !== false;
+    if (g.protected || g.inviolable === true) continue;
+    // The Python engine owns anonymous eligibility (swap priority, logical
+    // headroom and pressure guards). Missing budget means an older or unknown
+    // producer: advertise cache only, not pages that cannot safely be asked.
+    // Each row is a potential, not the actual/aggregate amount freed this pass.
+    var thrashing = g.thrashing === true;
+    var budget = typeof snapshot.anon_reclaim_budget_bytes === "number"
+      ? safeNonNeg(snapshot.anon_reclaim_budget_bytes) : 0;
+    var canSwap = g.swapable !== false && !thrashing && budget > 0;
     var recl = safeNonNeg(g.reclaimable);
     var anon = safeNonNeg(g.anon);
-    var give = recl + (canSwap ? anon : 0);
+    var give = Math.min(safeNonNeg(g.current), recl + (canSwap ? Math.min(anon, budget) : 0));
     if (give <= 64 * 1024 * 1024) continue;
-    var thrashing = g.thrashing === true;
     var giveLbl = formatBytes(give);
     rows.push({
-      key: String(g.name || ""),
-      label: String(g.label || g.name || "process"),
+      key: plainLabel(g.name, ""),
+      label: plainLabel(g.label, plainLabel(g.name, "process")),
       bytes: safeNonNeg(g.current),
       anon: anon,
       cache: recl,
@@ -252,11 +271,11 @@ function reclaimableGroups(snapshot, limit) {
       give: give,
       giveLabel: giveLbl,
       thrashing: thrashing,
-      subLabel: "can free " + giveLbl + (thrashing ? " · thrashing" : ""),
+      subLabel: giveLbl + " eligible" + (thrashing ? " · thrashing" : ""),
       protected: g.protected === true,
       inviolable: g.inviolable === true,
       action: rowAction(g),
-      kind: String(g.kind || "")
+      kind: plainLabel(g.kind, "")
     });
   }
   // Ordered by what this pass could RECOVER, which is not the same as size: a
@@ -273,8 +292,8 @@ function protectedGroups(snapshot, limit) {
     .filter(function (g) { return g && typeof g === "object" && g.protected === true; })
     .map(function (g) {
       return {
-        key: String(g.name || ""),
-        label: String(g.label || g.name || "protected"),
+        key: plainLabel(g.name, ""),
+        label: plainLabel(g.label, plainLabel(g.name, "protected")),
         bytes: safeNonNeg(g.current),
         anon: safeNonNeg(g.anon),
         cache: safeNonNeg(g.reclaimable),
@@ -282,7 +301,7 @@ function protectedGroups(snapshot, limit) {
         protected: true,
         inviolable: g.inviolable === true,
         action: rowAction(g),
-        kind: String(g.kind || "")
+        kind: plainLabel(g.kind, "")
       };
     });
   rows.sort(function (a, b) { return b.bytes - a.bytes; });
@@ -300,17 +319,18 @@ function swapRows(snapshot) {
   return snapshot.zram.devices
     .filter(function (d) { return d && typeof d === "object"; })
     .map(function (d) {
-      // Prefer the daemon's own ram_backed flag; fall back to case-insensitive
-      // name heuristic only when the flag is absent (older daemon versions).
+      // Prefer the daemon's own ram_backed flag. An older snapshot without
+      // that flag may identify a canonical zram device, but never a swapfile
+      // merely containing that substring.
       var isZram = typeof d.ram_backed === "boolean"
         ? d.ram_backed
-        : String(d.name || "").toLowerCase().indexOf("zram") >= 0;
+        : d.type !== "file" && /^\/dev\/zram[0-9]+$/i.test(plainLabel(d.name, ""));
       var size = safeNonNeg(d.size);
       var used = safeNonNeg(d.used);
       var fraction = size > 0 ? Math.min(1, used / size) : 0;
       if (!isFinite(fraction) || fraction < 0) fraction = 0;
       var isConcern = !isZram && fraction > 0.25;
-      var rawName = String(d.name || "swap");
+      var rawName = plainLabel(d.name, "swap");
       return {
         key: rawName,
         label: isZram ? "zram (RAM)" : (isConcern ? rawName + " (slow disk)" : rawName),
@@ -366,15 +386,52 @@ function parseSnapshot(raw) {
   // A fresh daemon snapshot with invalid memory metrics is still useful: it
   // tells the panel the sensor is unreadable. Do not reject it and keep an old
   // healthy reading on screen.
-  if (data.state === "unknown" && data.memory_reading_valid === false) return data;
-  if (data.mem_total === null || typeof data.mem_total === "boolean") return null;
-  var mt = Number(data.mem_total);
-  if (!isFinite(mt) || mt <= 0) return null;
+
+  // The daemon emits JSON numbers, not coercible arrays or strings. A fresh
+  // structurally valid but inconsistent reading must NOT replace an earlier
+  // warning with Healthy; keep its heartbeat/pause metadata, hide measurements.
+  var mt = data.mem_total;
+  var validTotal = typeof mt === "number" && isFinite(mt) && mt > 0;
+  // A recognizable timestamped daemon envelope is different from a JSON
+  // fragment. Its unreadable fields must supersede the last good screen.
+  var recognizable = (data.state === "unknown" && data.memory_reading_valid === false)
+    || (typeof data.state === "string" && typeof data.checked_at === "number"
+        && isFinite(data.checked_at) && data.checked_at > 0);
+  if (!validTotal && !recognizable) return null;
+  // Other consumers (Service / IPC) use these fields for process lifecycle
+  // decisions. Never let an object/string-coercion turn them into commands.
+  if (typeof data.version !== "string"
+      || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*$/.test(data.version)) delete data.version;
+  if (typeof data.checked_at !== "number" || !isFinite(data.checked_at) || data.checked_at < 0) delete data.checked_at;
+  if (typeof data.interval_idle !== "number" || !isFinite(data.interval_idle)
+      || data.interval_idle <= 0 || data.interval_idle > 3600) delete data.interval_idle;
+  if (typeof data.paused !== "boolean") delete data.paused;
+  var available = data.mem_available;
+  var pct = data.free_percent;
+  var invalidFlag = Object.prototype.hasOwnProperty.call(data, "memory_reading_valid")
+    && data.memory_reading_valid !== true;
+  if (Object.prototype.hasOwnProperty.call(data, "memory_breakdown_valid")
+      && typeof data.memory_breakdown_valid !== "boolean") data.memory_breakdown_valid = false;
+  if (!validTotal || isUnknown(data.state) || invalidFlag
+      || typeof available !== "number" || !isFinite(available)
+      || available < 0 || available > mt
+      || typeof pct !== "number" || !isFinite(pct) || pct < 0 || pct > 100
+      // Python publishes the percentage rounded to one decimal place.
+      || Math.abs(pct - 100 * (available / mt)) > 0.051) {
+    data.state = "unknown";
+    data.memory_reading_valid = false;
+    data.memory_breakdown_valid = false;
+    data.forecast = null;
+    data.mem_available = null;
+    data.free_percent = null;
+    data.anon_reclaim_budget_bytes = 0;
+    if (!validTotal) data.mem_total = null;
+  }
   return data;
 }
 
 function parseResult(raw) {
-  var text = String(raw == null ? "" : raw).trim();
+  var text = plainLabel(raw, "").trim();
   if (!text) return null;
   var data = null;
   try {
@@ -387,7 +444,7 @@ function parseResult(raw) {
 
 // The helper emits one JSON object; anything else means a broken run.
 function parseJsonLine(line) {
-  var text = String(line || "").trim();
+  var text = plainLabel(line, "").trim();
   if (!text || text.charAt(0) !== "{") return null;
   return parseSnapshot(text);
 }
@@ -442,12 +499,12 @@ function parsePauseState(snapshot, nowSeconds) {
   var untilRaw = snapshot.paused_until;
   var hasUntil = untilRaw !== null && untilRaw !== undefined
     && typeof untilRaw !== "boolean" && typeof untilRaw !== "object"
-    && isFinite(Number(untilRaw)) && Number(untilRaw) > 0;
-  var untilSec = hasUntil ? Number(untilRaw) : 0;
+    && isFinite(numericScalar(untilRaw)) && numericScalar(untilRaw) > 0;
+  var untilSec = hasUntil ? numericScalar(untilRaw) : 0;
   var nowSec = (nowSeconds !== undefined && nowSeconds !== null
     && typeof nowSeconds !== "boolean" && typeof nowSeconds !== "object"
-    && isFinite(Number(nowSeconds)) && Number(nowSeconds) > 0)
-    ? Number(nowSeconds) : 0;
+    && isFinite(numericScalar(nowSeconds)) && numericScalar(nowSeconds) > 0)
+    ? numericScalar(nowSeconds) : 0;
 
   var remaining = 0;
   if (hasUntil && nowSec > 0) {
@@ -480,8 +537,8 @@ function watchLine(snapshot, daemonUp, nowSeconds) {
     return "Automatic protection is paused";
   }
   if (!daemonUp) return "Automatic protection is not running";
-  if (snapshot && (snapshot.state === "unknown" || snapshot.memory_reading_valid === false)) {
-    return "Memory reading unavailable — cannot read /proc/meminfo";
+  if (!snapshot || isUnknown(snapshot.state) || snapshot.memory_reading_valid === false) {
+    return "Memory reading unavailable";
   }
   var held = snapshot && Array.isArray(snapshot.held_by)
     ? snapshot.held_by.filter(function (h) { return typeof h === "string" && h.length > 0; })
@@ -507,15 +564,16 @@ function watchLine(snapshot, daemonUp, nowSeconds) {
 function freePercentLabel(snapshot) {
   if (!snapshot || snapshot.state === "unknown" || snapshot.memory_reading_valid === false) return "--%";
   if (snapshot.free_percent === null || typeof snapshot.free_percent === "boolean") return "--%";
-  var percent = Number(snapshot.free_percent);
-  if (!isFinite(percent)) return "--%";
+  var percent = numericScalar(snapshot.free_percent);
+  if (!isFinite(percent) || percent < 0 || percent > 100
+      || typeof snapshot.free_percent === "object") return "--%";
   return Math.round(percent) + "%";
 }
 
 function freeFraction(snapshot) {
   if (!snapshot || safeNonNeg(snapshot.mem_total) <= 0) return 1;
   if (snapshot.free_percent === null || typeof snapshot.free_percent === "boolean") return 1;
-  var pct = Number(snapshot.free_percent);
+  var pct = numericScalar(snapshot.free_percent);
   if (!isFinite(pct)) return 1;
   return Math.max(0, Math.min(1, pct / 100));
 }
@@ -534,14 +592,14 @@ function trendArrow(snapshot) {
   if (!snapshot || snapshot.state === "unknown" || snapshot.memory_reading_valid === false) return "";
   var fc = snapshot.forecast;
   if (!fc || typeof fc !== "object") return "";
-  var rate = Number(fc.rate_bytes_per_sec);
+  var rate = numericScalar(fc.rate_bytes_per_sec);
   if (!isFinite(rate)) return "";
   if (fc.will_cross === true && (fc.urgency === "imminent" || fc.urgency === "soon") && rate < 0) {
     return " ↓";
   }
   if (Math.abs(rate) < 4 * 1024 * 1024) return "";
   if (fc.confidence !== undefined && fc.confidence !== null) {
-    var conf = Number(fc.confidence);
+    var conf = numericScalar(fc.confidence);
     if (!isFinite(conf) || conf < 0.35) return "";
   }
   return rate < 0 ? " ↓" : " ↑";
@@ -549,7 +607,7 @@ function trendArrow(snapshot) {
 
 // Enhanced bar label: percentage + trend arrow (when relevant).
 function barLabel(snapshot) {
-  if (!snapshot || snapshot.state === "unknown" || snapshot.memory_reading_valid === false) return "--";
+  if (!snapshot || isUnknown(snapshot.state) || snapshot.memory_reading_valid === false) return "--";
   var pct = freePercentLabel(snapshot);
   if (pct === "--%") return "--";
   return pct + trendArrow(snapshot);
@@ -558,7 +616,7 @@ function barLabel(snapshot) {
 // Rich tooltip with ETA and culprit when available.
 function barTooltip(snapshot, nowSeconds) {
   if (!snapshot || typeof snapshot !== "object") return "Measuring memory…";
-  if (snapshot.state === "unknown" || snapshot.memory_reading_valid === false) {
+  if (isUnknown(snapshot.state) || snapshot.memory_reading_valid === false) {
     return "Memory reading unavailable";
   }
   var pct = freePercentLabel(snapshot);
@@ -609,19 +667,19 @@ function sessionImpactRow(snapshot, nowSeconds) {
 
   var lastLabel = "";
   var lastTs = safeNonNeg(ss.last_relief_ts);
-  var nowSec = Number(nowSeconds);
+  var nowSec = numericScalar(nowSeconds);
   if (lastTs > 0 && isFinite(nowSec) && nowSec >= lastTs - 15) {
     var ago = Math.max(0, nowSec - lastTs);
     var agoStr = ago < 90 ? Math.max(1, Math.round(ago)) + "s ago"
       : ago < 5400 ? Math.round(ago / 60) + " min ago"
       : (ago / 3600).toFixed(1) + " h ago";
     var lastBytes = safeNonNeg(ss.last_relief_bytes);
-    var who = typeof ss.last_relief_label === "string" && ss.last_relief_label.trim() !== ""
-      ? " (" + ss.last_relief_label.trim() + ")" : "";
+    // A pass may contain more than one target. Its aggregate bytes are not
+    // the bytes freed by the first (or stale historical) app label.
     if (lastBytes > 0) {
-      lastLabel = formatBytes(lastBytes) + who + " freed " + agoStr;
+      lastLabel = formatBytes(lastBytes) + " reclaimed " + agoStr;
     } else {
-      lastLabel = "last relief" + who + " " + agoStr;
+      lastLabel = "last relief " + agoStr;
     }
   }
 

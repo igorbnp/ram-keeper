@@ -22,7 +22,7 @@ case "$*" in
   "--user is-active --quiet ram-keeper.service") [[ -e "$SYSTEMCTL_ACTIVE" ]] ;;
   "--user is-enabled ram-keeper.service") [[ -e "$HOME/.config/systemd/user/ram-keeper.service" ]] ;;
   "--user try-restart ram-keeper.service") exit 0 ;;
-  "--user restart ram-keeper.service"|"--user start ram-keeper.service") touch "$SYSTEMCTL_ACTIVE" ;;
+  "--user restart ram-keeper.service"|"--user start ram-keeper.service") [[ "${FAIL_DAEMON_START:-0}" == "1" ]] || touch "$SYSTEMCTL_ACTIVE" ;;
   "--user try-restart ram-keeper-notify.service") exit 0 ;;
   "--user restart ram-keeper-notify.service"|"--user start ram-keeper-notify.service") touch "$NOTIFY_ACTIVE" ;;
   "--user is-active --quiet ram-keeper-notify.service") [[ -e "$NOTIFY_ACTIVE" ]] ;;
@@ -39,43 +39,99 @@ cat >"$TMP/bin/journalctl" <<'MOCK'
 exit 0
 MOCK
 
-chmod +x "$TMP/bin/systemctl" "$TMP/bin/journalctl"
-
-if [[ -d /sys/fs/cgroup ]] && stat -fc %T /sys/fs/cgroup 2>/dev/null | grep -q cgroup2fs; then
-  "$PLUGIN/install.sh" >"$TMP/install.log" 2>&1 || {
-    cat "$TMP/install.log"
-    echo "FAIL: installer exited nonzero"
-    exit 1
-  }
-
-  if [[ ! -e "$SYSTEMCTL_ACTIVE" ]]; then
-    echo "FAIL: installer left ram-keeper.service inactive"
-    cat "$TMP/install.log"
-    exit 1
-  fi
-  if [[ ! -e "$NOTIFY_ACTIVE" ]]; then
-    echo "FAIL: installer left ram-keeper-notify.service inactive (D-16 try-restart bug)"
-    cat "$TMP/install.log"
-    exit 1
-  fi
-  if ! grep -q '^Environment=RAM_KEEPER_PYTHON=' "$HOME/.config/systemd/user/ram-keeper-notify.service"; then
-    echo "FAIL: rendered notify unit is missing Environment=RAM_KEEPER_PYTHON="
-    exit 1
-  fi
-  if [[ ! -f "$HOME/.config/user-tmpfiles.d/ram-keeper.conf" ]]; then
-    echo "FAIL: user-tmpfiles.d/ram-keeper.conf was not created"
-    exit 1
-  fi
-  echo "PASS: inactive RAM Keeper and notifier services were started"
+cat >"$TMP/bin/systemd-tmpfiles" <<'MOCK'
+#!/usr/bin/env bash
+exit 0
+MOCK
+# Simulate cgroup-v2 precondition on CI containers; no systemd unit or real
+# reclaim is started. Stub the helper only for resource reads/doctor.
+cat >"$TMP/bin/stat" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "$*" == "-fc %T $RAM_KEEPER_CGROUP_ROOT" ]]; then
+  echo cgroup2fs
 else
-  # Non-cgroup2fs host (container/non-Linux): seed expected post-install state
-  # to exercise `./install.sh --check` read-only diagnostics.
-  mkdir -p "$HOME/.config/systemd/user" "$HOME/.local/state/ram-keeper/flags"
-  touch "$HOME/.config/systemd/user/ram-keeper.service" \
-        "$HOME/.config/systemd/user/ram-keeper-notify.service" \
-        "$SYSTEMCTL_ACTIVE" "$NOTIFY_ACTIVE"
-  echo "SKIP: full install skipped (no cgroup2fs); exercising --check"
+  exec /usr/bin/stat "$@"
 fi
+MOCK
+cat >"$TMP/bin/python-fixture" <<'MOCK'
+#!/usr/bin/env bash
+case "${2:-}" in
+  --once)
+    case "${FAIL_HELPER_SNAPSHOT:-}" in
+      exit) exit 1 ;;
+      invalid) echo 'not json' ;;
+      unmeasured) echo '{"free_percent":0,"state":"unknown","memory_reading_valid":false}' ;;
+      *) printf '%s\n' '{"free_percent":40,"mem_total":8192,"state":"ok","memory_reading_valid":true}' ;;
+    esac ;;
+
+  --doctor) echo 'fixture doctor'; exit 0 ;;
+  *) exec /usr/bin/python3 "$@" ;;
+esac
+MOCK
+export RAM_KEEPER_PYTHON="$TMP/bin/python-fixture"
+export RAM_KEEPER_CGROUP_ROOT="$TMP/cgroup"
+mkdir -p "$RAM_KEEPER_CGROUP_ROOT"
+cat >"$TMP/bin/sleep" <<'MOCK'
+#!/usr/bin/env bash
+exit 0
+MOCK
+chmod +x "$TMP/bin/systemctl" "$TMP/bin/journalctl" "$TMP/bin/systemd-tmpfiles" "$TMP/bin/stat" "$TMP/bin/python-fixture" "$TMP/bin/sleep"
+
+"$PLUGIN/install.sh" >"$TMP/install.log" 2>&1 || {
+  cat "$TMP/install.log"
+  echo "FAIL: installer exited nonzero"
+  exit 1
+}
+
+if [[ ! -e "$SYSTEMCTL_ACTIVE" ]]; then
+  echo "FAIL: installer left ram-keeper.service inactive"
+  cat "$TMP/install.log"
+  exit 1
+fi
+if [[ ! -e "$NOTIFY_ACTIVE" ]]; then
+  echo "FAIL: installer left ram-keeper-notify.service inactive (D-16 try-restart bug)"
+  cat "$TMP/install.log"
+  exit 1
+fi
+if ! grep -q '^Environment=RAM_KEEPER_PYTHON=' "$HOME/.config/systemd/user/ram-keeper-notify.service"; then
+  echo "FAIL: rendered notify unit is missing Environment=RAM_KEEPER_PYTHON="
+  exit 1
+fi
+if [[ ! -f "$HOME/.config/user-tmpfiles.d/ram-keeper.conf" ]]; then
+  echo "FAIL: user-tmpfiles.d/ram-keeper.conf was not created"
+  exit 1
+fi
+echo "PASS: inactive RAM Keeper and notifier services were started"
+rm -f "$SYSTEMCTL_ACTIVE"
+if FAIL_DAEMON_START=1 "$PLUGIN/install.sh" >"$TMP/failure.log" 2>&1; then
+  cat "$TMP/failure.log"
+  echo "FAIL: installer reported success after daemon remained inactive"
+  exit 1
+fi
+if grep -q 'done. The bar widget' "$TMP/failure.log"; then
+  echo "FAIL: installer claimed done despite inactive daemon"
+  exit 1
+fi
+touch "$SYSTEMCTL_ACTIVE"
+echo "PASS: installer exits nonzero rather than announcing success for an inactive daemon"
+snapshot_failures=0
+for mode in exit invalid unmeasured; do
+  if FAIL_HELPER_SNAPSHOT="$mode" "$PLUGIN/install.sh" >"$TMP/snapshot-$mode.log" 2>&1; then
+    cat "$TMP/snapshot-$mode.log"
+    echo "FAIL: installer announces success for unreadable/unmeasured snapshot ($mode)"
+    snapshot_failures=$((snapshot_failures + 1))
+    continue
+  fi
+  if grep -q 'done. The bar widget' "$TMP/snapshot-$mode.log"; then
+    echo "FAIL: false done message for snapshot mode $mode"
+    exit 1
+  fi
+  echo "PASS: invalid snapshot ($mode) cannot complete install"
+done
+
+
+
+(( snapshot_failures == 0 )) || exit 1
 
 # Verify `--check` honours RAM_KEEPER_STATE_DIR and Hermes profile skills.
 mkdir -p "$TMP/custom-state/flags" "$TMP/hermes/profiles/dev/skills/ram-memory-diagnosis"

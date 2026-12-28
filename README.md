@@ -179,6 +179,10 @@ above a 64 MiB per-device reserve. If disk swap is active, only zram with
 a verified higher priority contributes to the request limit; ties, unknown
 disk priorities, or no eligible space do not authorize an anonymous pass.
 The limit uses a snapshot, not a kernel reservation against concurrent use.
+Before each anonymous request, refresh the zram/pressure checks; unreadable
+full PSI suppresses anonymous reclaim. Each pass also checks the current
+cgroup identity, leaf status, resident bytes, and protection, and a local lock
+prevents overlapping automatic/manual reclaim passes.
 `install.sh` warns when `zram0` is absent.
 
 ## Install
@@ -247,8 +251,8 @@ Click the bar widget (or `omarchy-shell io.github.igorbnp.ram-keeper toggle`). I
 - **Swap rows** — disk swap and zram listed separately, and zram is explicitly
   *not* flagged red when it's full, because a full zram is compressed RAM, not
   a performance cliff.
-- **Available to reclaim** — the processes the daemon would take from, largest
-  first, with their sizes.
+- **Available to reclaim** — potential eligible pages per process, not promised
+  freed bytes. Without verified anonymous headroom, only cache is eligible.
 - **Never reclaimed** — what's protected and why it's still listed: Hyprland,
   the shell, PipeWire, Syncthing, Ollama, the Hermes gateway, SIA, and the
   daemon. A name protects that unit only: `syncthing` does not cover
@@ -287,9 +291,11 @@ one that names them.
   started has no trend and says `Steady`. This is inherent: a trend needs
   samples. The panel shows `Steady — nothing is trending` rather than a blank.
 - **The "freed" figure depends on the live zram compression ratio**, which
-  varies with the data. Highly compressible memory (zeros, sparse buffers)
-  inflates it; incompressible data deflates it. The ratio is read from
-  `/sys/block/zram0/mm_stat` at the time of each pass, not assumed.
+  varies with the data. Use the least optimistic observed active-device ratio;
+  if no usable ratio is measured, assume no compression benefit. If swap
+  accounting cannot be read, do not credit the request as memory freed. This
+  is still an estimate, not a physical RAM reservation or an attribution of
+  total reclaimed bytes to one app.
 - **`per-cgroup PSI` is not used**, because `cgroup.pressure` is not populated
   on all kernels — on the kernel this was developed against (7.2.5) every
   cgroup reports a bare `"1"`. Victims are scored by `memory.current` and

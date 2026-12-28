@@ -67,3 +67,42 @@ experiment queue, not the running service.
   tokens respectively). No new matched line; no checks disabled or exemptions
   added. Personal-name matching not measured. Treat this as a pre-existing
   scanner false-positive blocker to automatic promotion, not a green gate.
+
+## Second iteration: adversarial correction and re-test
+
+Starting point: public PR #10, `3ca3a090` (all three hosted workflows passed).
+The following independent fixture failures were reproduced before repair:
+
+- Protected subtrees, replaced/resized cgroups, newly created descendants and
+  overlapping manual/automatic passes: validate ancestor protection, directory
+  identity and leaf/current memory immediately before reclaim; serialize passes.
+- New pause/protection during sampling or between requests: recheck live controls.
+  A manual forced request remains distinct from automatic protection. An in-flight
+  kernel request cannot be cancelled atomically by this user-level guard.
+- Unreadable full PSI, changed swap headroom and incomplete swap accounting:
+  conservative refusal and accounting, rather than an assumed compression gain.
+  Publish the eligible anonymous headroom for the panel, not a reservation.
+- Corrupt or inconsistent snapshot, nested JSON types, invalid metadata and
+  legacy swap name lookalikes: no false Healthy, 150% or restart from a coerced
+  object. Preserve unknown readings, distinguish available vs unused and report
+  eligible pages, not guaranteed freed bytes.
+- Installer, service and notification: no successful installation message when
+  the daemon/reading is invalid; preserve a confirmed pause against stale or
+  future-dated repeated frames; distinguish selection for termination from a
+  confirmed kill; notify using the current measured result, not an earlier pass;
+  enforce a shared anti-flood ceiling while the notifier is running.
+
+Independent follow-up: engine's 84 policy + 128 core tests passed, including
+reproduction of pause/protection races. Model review ran 104,658 assertions
+(including 50,005 valid rounded snapshots) in addition to its own suite. Final
+Node model/Service harness: 236 checks; unknown UI: 30; QML structure: 37. Outer
+review repeated both orders of pause-marker/future-frame replay and a genuinely
+new heartbeat (4/4). Installer 6/6, notifier focal tests and full fixture suite
+passed. A bounded 600-pass synthetic exercise with recorded requests found no
+violations of the tested request limits in those cases. This is not exhaustive.
+
+No live memory stress, no installation, no PC1 access, no real kernel reclaim.
+All tests use isolated inputs/stubs/read-only queries. The final native release
+still requires Omarchy/Wayland, actual cgroup/zram pressure and performance
+acceptance on an appropriate machine. Stop expanding this patch after the
+confirmed counterexamples and independent retests, not after a claim of zero bugs.
