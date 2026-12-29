@@ -806,6 +806,208 @@ def test_mode_change_busy_until_active_pass_releases_lock(tmp_path):
     assert st.reclaim_from.asks == []
 
 
+@pytest.mark.parametrize("contents,marker", [
+    (None, True),  # legacy pause marker or missing pause record after a restore
+    ("{", True),
+    ("{}", False),
+    ('{"paused_until":"never"}', True),
+    ('{"paused_until":false}', False),
+    ('{"paused_until":null,"paused_until":1}', True),
+    ('{"paused_until":1e999}', True),
+    ('{"paused_until":-1}', True),
+])
+def test_ambiguous_pause_preserves_user_intent(contents, marker):
+    state = rk.state_dir()
+    state.mkdir(parents=True)
+    pause = state / "pause.json"
+    if contents is not None:
+        pause.write_text(contents, encoding="utf-8")
+    flag = state / "paused-by-user"
+    if marker:
+        flag.touch()
+    before = {p.name: p.read_bytes() for p in state.iterdir()}
+    snap = make_snapshot([make_group("fictional.scope", 512 * MB,
+                                     anon=400 * MB, reclaimable=100 * MB)])
+    s = steward_with()
+    s.reclaim_from = Recorder()
+    # The plan is hypothetical and may not repair/erase the record.
+    decision = s.plan(snap)["decision"]
+    assert decision["planned_bytes"] == 0 and decision["reason"] == "paused"
+    assert before == {p.name: p.read_bytes() for p in state.iterdir()}
+    result = s.relieve(snap)
+    assert not result["acted"] and not s.reclaim_from.asks and s._paused
+    assert result["reason"] == "paused"
+    assert all((state / name).read_bytes() == data for name, data in before.items())
+    # Explicit manual relief still has its documented meaning in active mode;
+    # observation is an independent veto, not changed by a pause/resume.
+    s.relieve(snap, force=True)
+    assert s.reclaim_from.asks
+
+
+@pytest.mark.parametrize("kind", ["oversized", "directory", "broken-link"])
+def test_unreadable_pause_record_is_conservative(kind):
+    state = rk.state_dir()
+    state.mkdir(parents=True)
+    pause = state / "pause.json"
+    if kind == "oversized":
+        pause.write_bytes(b" " * (64 * 1024 + 1))
+    elif kind == "directory":
+        pause.mkdir()
+    else:
+        try:
+            pause.symlink_to(state / "missing-record")
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks unavailable")
+    s = steward_with()
+    s.reclaim_from = Recorder()
+    snap = make_snapshot([make_group("fictional.scope", 512 * MB,
+                                     anon=400 * MB, reclaimable=100 * MB)])
+    assert s.plan(snap)["decision"]["planned_bytes"] == 0
+    assert not s.relieve(snap)["acted"] and s._paused and not s.reclaim_from.asks
+    assert pause.is_symlink() or pause.exists()
+
+
+def test_ambiguous_pause_doctor_and_resume(monkeypatch):
+    state = rk.state_dir()
+    state.mkdir(parents=True)
+    (state / "paused-by-user").touch()
+    (state / "pause.json").write_text("{", encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in state.iterdir()}
+    _, receipt = rk.doctor(as_json=True)
+    pause_check = next(c for c in json.loads(receipt)["checks"] if c["name"] == "pause")
+    assert not pause_check["ok"] and "paused" in pause_check["detail"].lower()
+    assert before == {p.name: p.read_bytes() for p in state.iterdir()}
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    assert rk.resume_daemon()["paused"] is False
+    assert not (state / "paused-by-user").exists()
+    assert not (state / "pause.json").exists()
+    s = steward_with()
+    s.reclaim_from = Recorder()
+    snap = make_snapshot([make_group("fictional.scope", 512 * MB,
+                                     anon=400 * MB, reclaimable=100 * MB)])
+    assert s.plan(snap)["decision"]["planned_bytes"] > 0
+    assert s.relieve(snap)["acted"] and s.reclaim_from.asks
+
+
+@pytest.mark.parametrize("record", [
+    '{"set_at":2,"paused_until":1}',
+    '{"set_at":true,"paused_until":1}',
+    '{"set_at":-1,"paused_until":1}',
+    '{"set_at":1e999,"paused_until":1}',
+    '{"set_at":"1","paused_until":2}',
+])
+def test_inconsistent_pause_cannot_auto_expire(record):
+    state = rk.state_dir()
+    state.mkdir(parents=True)
+    pause = state / "pause.json"
+    pause.write_text(record, encoding="utf-8")
+    flag = state / "paused-by-user"
+    flag.touch()
+    s = steward_with()
+    s.reclaim_from = Recorder()
+    snap = make_snapshot([make_group("fictional.scope", 512 * MB,
+                                     anon=400 * MB, reclaimable=100 * MB)])
+    assert s.plan(snap)["decision"]["planned_bytes"] == 0
+    assert not s.relieve(snap)["acted"] and s._paused and not s.reclaim_from.asks
+    assert pause.read_text() == record and flag.exists()
+
+
+@pytest.mark.parametrize("marker", [b"1\n", b"incomplete"])
+def test_expired_pause_does_not_supersede_legacy_stop_marker(marker):
+    state = rk.state_dir()
+    state.mkdir(parents=True)
+    pause = state / "pause.json"
+    flag = state / "paused-by-user"
+    pause.write_text('{"paused_until":1}', encoding="utf-8")
+    flag.write_bytes(marker)
+    s = steward_with()
+    s.reclaim_from = Recorder()
+    snap = make_snapshot([make_group("fictional.scope", 512 * MB,
+                                     anon=400 * MB, reclaimable=100 * MB)])
+    # Legacy QML's explicit stop writes 1\n, not the empty modern marker.
+    # An unrelated expired record must not override this deliberate stop.
+    assert s.plan(snap)["decision"]["planned_bytes"] == 0
+    assert not s.relieve(snap)["acted"] and s._paused and not s.reclaim_from.asks
+    assert pause.read_text() == '{"paused_until":1}' and flag.read_bytes() == marker
+
+
+def test_expiry_preserves_late_legacy_stop(monkeypatch):
+    state = rk.state_dir()
+    state.mkdir(parents=True)
+    pause = state / "pause.json"
+    flag = state / "paused-by-user"
+    pause.write_text('{"set_at":0,"paused_until":1}', encoding="utf-8")
+    flag.touch()
+    real_unlink = Path.unlink
+    def late_marker(path, *args, **kwargs):
+        if path == pause:
+            flag.write_bytes(b"1\n")
+        return real_unlink(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", late_marker)
+    s = steward_with()
+    s.reclaim_from = Recorder()
+    snap = make_snapshot([make_group("fictional.scope", 512 * MB,
+                                     anon=400 * MB, reclaimable=100 * MB)])
+    assert not s.relieve(snap)["acted"]
+    assert s._paused and not s.reclaim_from.asks
+    assert flag.read_bytes() == b"1\n"
+    assert s.plan(snap)["decision"]["planned_bytes"] == 0
+
+
+def test_legacy_qml_stop_writer_serializes_with_pause_lock():
+    # Execute the exact QML argv script, never a systemctl or reclaim command.
+    # A child writer must not overwrite the marker while the reader owns lock.
+    import re
+    import subprocess
+    import time
+    state = rk.state_dir()
+    state.mkdir(parents=True)
+    marker = state / "paused-by-user"
+    marker.touch()
+    qml = (PLUGIN / "qml" / "Service.qml").read_text()
+    match = re.search(r'("[^"\n]*import pathlib,sys,os,fcntl,stat,tempfile[^"\n]*")', qml)
+    assert match is not None
+    script = json.loads(match.group(1))
+    child = None
+    try:
+        with rk._pause_lock():
+            child = subprocess.Popen([sys.executable, "-c", script, str(marker)],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # A bounded wait detects a writer that ignores the shared lock.
+            time.sleep(.3)
+            assert child.poll() is None
+            assert marker.read_bytes() == b""
+        _, err = child.communicate(timeout=5)
+        assert child.returncode == 0, err
+        assert marker.read_bytes() == b"1\n"
+    finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def test_expired_pause_cleanup_failure_retains_pause(monkeypatch):
+    state = rk.state_dir()
+    state.mkdir(parents=True)
+    pause = state / "pause.json"
+    flag = state / "paused-by-user"
+    pause.write_text('{"paused_until":1}', encoding="utf-8")
+    flag.touch()
+    real_unlink = Path.unlink
+    def refused(path, *args, **kwargs):
+        if path == pause:
+            raise PermissionError("retained pause")
+        return real_unlink(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", refused)
+    s = steward_with()
+    s.reclaim_from = Recorder()
+    snap = make_snapshot([make_group("fictional.scope", 512 * MB,
+                                     anon=400 * MB, reclaimable=100 * MB)])
+    assert not s.relieve(snap)["acted"]
+    assert s._paused and not s.reclaim_from.asks
+    assert pause.exists() and flag.exists()
+
+
 def test_readonly_plan_does_not_remove_expired_pause_or_create_state(monkeypatch):
     state = rk.state_dir()
     st = steward_with()
@@ -1444,3 +1646,34 @@ def test_observation_cli_real_processes_never_write_fake_cgroup(tmp_path):
 
 
 install_unittest_bridge(globals())
+
+
+def test_non_finite_json_constants_in_pause_record_retain_pause_and_block_reclaim(monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    for payload in (
+        '{"paused_until":1,"x":NaN}',
+        '{"paused_until":1,"x":Infinity}',
+        '{"paused_until":1,"nested":{"y":-Infinity}}',
+    ):
+        d = rk.state_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        pause = d / "pause.json"
+        marker = d / "paused-by-user"
+        pause.write_text(payload, encoding="utf-8")
+        marker.write_text("", encoding="utf-8")
+        st = steward_with(max_reclaim_per_pass=256 * MB)
+        st.reclaim_from = Recorder()
+        snap = make_snapshot([make_group("x.scope", 512 * MB, anon=400 * MB, reclaimable=100 * MB)])
+        assert rk._pause_reading()[0] == "uncertain"
+        res = st.relieve(snap)
+        assert not res["acted"] and res["reason"] == "paused"
+        assert not st.reclaim_from.asks
+        assert pause.exists() and marker.exists()
+
+
+def test_indefinite_pause_with_invalid_set_at_reports_uncertain():
+    d = rk.state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "pause.json").write_text('{"paused_until":null,"set_at":false}', encoding="utf-8")
+    assert rk._pause_reading()[0] == "uncertain"
+    assert rk._peek_paused() is True

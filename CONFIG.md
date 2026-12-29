@@ -53,6 +53,23 @@ and pause; resuming a pause does not turn it off. See
 [the observation contract](docs/observation-mode.md) for preview commands and
 transition/compatibility limits.
 
+### Pause and snooze recovery
+
+Automatic reclaim never treats a damaged pause record as permission to continue.
+A surviving stop marker without its record also means paused. Only a valid
+elapsed timed snooze resumes automatically after its record and modern (empty)
+marker have been cleared; a legacy explicit stop (`1\n`) or unfamiliar marker
+is never removed by expiry. `--doctor --json` distinguishes an invalid pause record from a
+valid snooze/stop and reports a timed expiry awaiting cleanup. Present request
+timestamps must be finite, nonnegative and no later than the expiry. The
+legacy STOP writer uses the same lock as pause cleanup. A marker independently
+written during cleanup is rechecked; external writers that ignore the lock
+are outside that serialization guarantee. `--plan` uses the
+same read-only pause interpretation and does not repair or expire either file.
+Use the normal explicit `--resume` action to clear a deliberately retained pause;
+that action does not switch observation mode off. An explicit manual request in
+active mode is still separate from the automatic pause, as before.
+
 ## Swap and request safety
 
 Anonymous reclaim requires a complete, readable swap inventory and verified

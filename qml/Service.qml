@@ -672,11 +672,12 @@ Item {
           // Fallback only for a legacy helper not supporting --pause at all.
           // A failed timed snooze must not become an indefinite stop.
           // Write paused-by-user
-          // safely via argv (no shell interpolation) and stop the unit.
+          // safely via argv (no shell interpolation), under the same pause lock
+          // as modern readers, then stop the unit.
           root.snoozeRemaining = 0
           root.ctlStep = "pause-fallback-flag"
           daemonCtlProc.command = [root.pythonBin, "-c",
-            "import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True, exist_ok=True); p.write_text('1\\n', encoding='utf-8')",
+            "import pathlib,sys,os,fcntl,stat,tempfile; p=pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True, exist_ok=True); fd=os.open(p.parent / '.pause.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\nif not stat.S_ISREG(os.fstat(fd).st_mode): raise OSError('pause lock is not regular')\nfcntl.flock(fd, fcntl.LOCK_EX)\nwith tempfile.NamedTemporaryFile(dir=p.parent, prefix='.legacy-stop.', delete=False) as tmp:\n tmp.write(b'1\\n'); name=tmp.name\ntry: os.replace(name,p)\nfinally: pathlib.Path(name).unlink(missing_ok=True); os.close(fd)",
             root.pauseFlagPath]
           daemonCtlProc.running = true
         } else {
