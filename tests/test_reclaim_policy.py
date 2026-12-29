@@ -1646,3 +1646,32 @@ def test_observation_cli_real_processes_never_write_fake_cgroup(tmp_path):
 
 
 install_unittest_bridge(globals())
+
+
+def test_non_finite_json_constants_in_pause_record_retain_pause_and_block_reclaim(monkeypatch):
+    monkeypatch.setattr(rk, "_sync_state_after_ctl", lambda: None)
+    for payload in (
+        '{"paused_until":1,"x":NaN}',
+        '{"paused_until":1,"x":Infinity}',
+        '{"paused_until":1,"nested":{"y":-Infinity}}',
+    ):
+        d = rk.state_dir()
+        pause = d / "pause.json"
+        marker = d / "paused-by-user"
+        pause.write_text(payload, encoding="utf-8")
+        marker.write_text("", encoding="utf-8")
+        st = steward_with(max_reclaim_per_pass=256 * MB)
+        st.reclaim_from = Recorder()
+        snap = make_snapshot([make_group("x.scope", 512 * MB, anon=400 * MB, reclaimable=100 * MB)])
+        assert rk._pause_reading()[0] == "uncertain"
+        res = st.relieve(snap)
+        assert not res["acted"] and res["reason"] == "paused"
+        assert not st.reclaim_from.asks
+        assert pause.exists() and marker.exists()
+
+
+def test_indefinite_pause_with_invalid_set_at_reports_uncertain():
+    d = rk.state_dir()
+    (d / "pause.json").write_text('{"paused_until":null,"set_at":false}', encoding="utf-8")
+    assert rk._pause_reading()[0] == "uncertain"
+    assert rk._peek_paused() is True

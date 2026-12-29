@@ -1004,10 +1004,25 @@ def _pause_reading() -> tuple[str, float | None, float | None]:
     raw, err = _read_regular_bytes(pause, max_bytes=64 * 1024)
     if raw is None or err is not None:
         return "uncertain", None, mtime
+    def _reject_constant(token: str) -> None:
+        raise ValueError(f"non-finite JSON constant: {token}")
+
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+        )
         if not isinstance(data, dict) or "paused_until" not in data:
             return "uncertain", None, mtime
+        when: float | None = None
+        if "set_at" in data:
+            set_at = data["set_at"]
+            if type(set_at) not in (int, float):
+                return "uncertain", None, mtime
+            when = float(set_at)
+            if not math.isfinite(when) or when < 0:
+                return "uncertain", None, mtime
         value = data["paused_until"]
         if value is None:
             return "indefinite", None, mtime
@@ -1019,13 +1034,8 @@ def _pause_reading() -> tuple[str, float | None, float | None]:
         # Modern records carry the time of the explicit request. An impossible
         # expiry must never override a stop. Older records without set_at
         # retain their documented finite-deadline compatibility.
-        if "set_at" in data:
-            set_at = data["set_at"]
-            if type(set_at) not in (int, float):
-                return "uncertain", None, mtime
-            when = float(set_at)
-            if not math.isfinite(when) or when < 0 or when > until:
-                return "uncertain", None, mtime
+        if when is not None and when > until:
+            return "uncertain", None, mtime
     except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         return "uncertain", None, mtime
     if time.time() < until:
