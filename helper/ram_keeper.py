@@ -971,23 +971,88 @@ def live_observe_setting() -> bool | None:
 
 
 
+def _pause_entry_present(path: Path) -> bool:
+    """Prove absence without following a broken symlink or hiding I/O errors."""
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _pause_reading() -> tuple[str, float | None, float | None]:
+    """Read one pause record, returning (state, deadline, observed mtime).
+
+    A damaged record or a surviving legacy stop marker cannot silently
+    authorize automatic reclaim. Only a valid finite expiry may auto-resume;
+    absence of both the record and marker allows legacy unpaused behavior.
+    This reader never creates locks, repairs files or expires a pause.
+    """
+    pause = state_dir() / "pause.json"
+    marker = state_dir() / "paused-by-user"
+    try:
+        observed = pause.lstat()
+    except FileNotFoundError:
+        return ("marker" if _pause_entry_present(marker) else "absent", None, None)
+    except OSError:
+        return "uncertain", None, None
+    mtime = observed.st_mtime
+    if not stat.S_ISREG(observed.st_mode):
+        return "uncertain", None, mtime
+    raw, err = _read_regular_bytes(pause, max_bytes=64 * 1024)
+    if raw is None or err is not None:
+        return "uncertain", None, mtime
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+        if not isinstance(data, dict) or "paused_until" not in data:
+            return "uncertain", None, mtime
+        value = data["paused_until"]
+        if value is None:
+            return "indefinite", None, mtime
+        if type(value) not in (int, float):
+            return "uncertain", None, mtime
+        until = float(value)
+        if not math.isfinite(until) or until < 0:
+            return "uncertain", None, mtime
+        # Modern records carry the time of the explicit request. An impossible
+        # expiry must never override a stop. Older records without set_at
+        # retain their documented finite-deadline compatibility.
+        if "set_at" in data:
+            set_at = data["set_at"]
+            if type(set_at) not in (int, float):
+                return "uncertain", None, mtime
+            when = float(set_at)
+            if not math.isfinite(when) or when < 0 or when > until:
+                return "uncertain", None, mtime
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
+        return "uncertain", None, mtime
+    if time.time() < until:
+        return "timed", until, mtime
+    # A modern snooze writes an empty marker. The legacy UI instead writes
+    # "1\n" when explicitly stopping the daemon. An expired record must not
+    # erase that independent stop; an unfamiliar marker is also a veto.
+    try:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return "uncertain", None, mtime
+    except FileNotFoundError:
+        return "expired", until, mtime
+    except OSError:
+        return "uncertain", None, mtime
+    marker_bytes, marker_err = _read_regular_bytes(marker, max_bytes=64 * 1024)
+    if marker_err is not None or marker_bytes is None:
+        return "uncertain", None, mtime
+    if marker_bytes == b"1\n":
+        return "marker", None, mtime
+    if marker_bytes != b"":
+        return "uncertain", None, mtime
+    return "expired", until, mtime
+
+
 def _peek_paused() -> bool:
     """Plan without cleaning up an expired pause or creating locks/state."""
-    raw, err = _read_regular_bytes(state_dir() / "pause.json", max_bytes=64 * 1024)
-    if err == "missing":
-        return False
-    if raw is None or err is not None:
-        return True
-    try:
-        data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict):
-            return False
-        until = data.get("paused_until")
-        return until is None or (isinstance(until, (int, float)) and not isinstance(until, bool)
-                                 and math.isfinite(until) and time.time() < until)
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        return False
-
+    return _pause_reading()[0] not in ("absent", "expired")
 
 
 def load_config() -> dict:
@@ -2400,8 +2465,9 @@ class Steward:
     def _check_pause(self) -> None:
         """Observe or expire a pause without racing a later user request."""
         pause_path = state_dir() / "pause.json"
-        # A read-only check with no pause need not create a state directory.
-        if not pause_path.exists():
+        marker_path = state_dir() / "paused-by-user"
+        # A routine check with neither record nor marker creates no lock/state.
+        if not (_pause_entry_present(pause_path) or _pause_entry_present(marker_path)):
             self._paused = False
             self._paused_until = None
             self._seen_pause_mtime = None
@@ -2414,75 +2480,45 @@ class Steward:
             self._paused = True
             self._paused_until = None
             try:
-                self._seen_pause_mtime = pause_path.stat().st_mtime
+                self._seen_pause_mtime = pause_path.lstat().st_mtime
             except OSError:
                 self._seen_pause_mtime = None
 
     def _check_pause_locked(self) -> None:
-        pause_path = state_dir() / "pause.json"
-        marker_path = state_dir() / "paused-by-user"
-        raw, err = _read_regular_bytes(pause_path, max_bytes=64 * 1024)
-        if err == "missing":
-            self._paused = False
-            self._paused_until = None
-            self._seen_pause_mtime = None
+        status, until, mtime = _pause_reading()
+        self._seen_pause_mtime = mtime
+        self._paused_until = until if status == "timed" else None
+        self._paused = status != "absent"
+        if status != "expired":
             return
-        if raw is None or err is not None:
-            # Pause file could not be proven absent or read safely; fail closed
-            # to match _peek_paused() and block automatic reclaim.
-            self._paused = True
-            self._paused_until = None
-            try:
-                self._seen_pause_mtime = pause_path.stat().st_mtime
-            except OSError:
-                self._seen_pause_mtime = None
-            return
+        # An expired valid record resumes only after clearing both files.
+        # If a cleanup fails, retain the pause and let the caller explicitly
+        # resume or retry rather than start asking the kernel for memory.
+        pause, marker = state_dir() / "pause.json", state_dir() / "paused-by-user"
         try:
-            st_mtime = pause_path.stat().st_mtime
+            pause.unlink()
+        except FileNotFoundError:
+            pass
         except OSError:
-            st_mtime = None
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError, RecursionError):
-            self._paused = False
-            self._paused_until = None
-            self._seen_pause_mtime = st_mtime
             return
-        if not isinstance(data, dict):
-            self._paused = False
-            self._paused_until = None
-            self._seen_pause_mtime = st_mtime
+        # Revalidate after removing the old record. A legacy STOP observed
+        # here must survive and veto expiry. All supported user-control
+        # writers serialize on .pause.lock; arbitrary external writers that
+        # ignore that lock cannot be made atomic with a kernel reclaim.
+        if _pause_entry_present(pause):
             return
-        paused_until = data.get("paused_until")
-        if paused_until is None:
-            # Indefinite pause
-            self._paused = True
-            self._paused_until = None
-            self._seen_pause_mtime = st_mtime
-        elif (isinstance(paused_until, (int, float))
-              and not isinstance(paused_until, bool)
-              and math.isfinite(paused_until)):
-            if time.time() < paused_until:
-                self._paused = True
-                self._paused_until = float(paused_until)
-                self._seen_pause_mtime = st_mtime
-            else:
-                # Pause expired — clean up both pause.json and paused-by-user
-                self._paused = False
-                self._paused_until = None
-                self._seen_pause_mtime = None
-                try:
-                    pause_path.unlink()
-                except OSError:
-                    pass
-                try:
-                    marker_path.unlink()
-                except OSError:
-                    pass
-        else:
-            self._paused = False
-            self._paused_until = None
-            self._seen_pause_mtime = st_mtime
+        if _pause_entry_present(marker):
+            marker_bytes, marker_err = _read_regular_bytes(marker, max_bytes=64 * 1024)
+            if marker_err is not None or marker_bytes != b"":
+                return
+            try:
+                marker.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return
+        self._paused = False
+        self._seen_pause_mtime = None
 
     # -- loop ------------------------------------------------------------
     def run_forever(self) -> None:
@@ -2575,7 +2611,7 @@ class Steward:
         pause_path = state_dir() / "pause.json"
         if seen_pause is _UNSET:
             try:
-                seen_pause = pause_path.stat().st_mtime
+                seen_pause = pause_path.lstat().st_mtime
             except OSError:
                 seen_pause = None
         while remaining > 0:
@@ -2588,7 +2624,7 @@ class Steward:
             if cur_config != seen_config:
                 return
             try:
-                cur_pause = pause_path.stat().st_mtime
+                cur_pause = pause_path.lstat().st_mtime
             except OSError:
                 cur_pause = None
             if cur_pause != seen_pause:
@@ -3182,23 +3218,14 @@ def doctor(as_json: bool = False) -> tuple[int, str]:
         pass
     checks.append({"name": "state_freshness", "ok": state_ok, "detail": state_detail})
 
-    # 9. pause state (read-only check without mutating files)
-    pause_path = state_dir() / "pause.json"
-    paused = False
-    raw_pause, err_pause = _read_regular_bytes(pause_path, max_bytes=64 * 1024)
-    if raw_pause is not None and err_pause is None:
-        try:
-            pdata = json.loads(raw_pause.decode("utf-8"))
-            if isinstance(pdata, dict):
-                pu = pdata.get("paused_until")
-                if pu is None:
-                    paused = True
-                elif isinstance(pu, (int, float)) and not isinstance(pu, bool) and math.isfinite(pu):
-                    paused = time.time() < pu
-        except (UnicodeDecodeError, ValueError, RecursionError):
-            pass
-    checks.append({"name": "pause", "ok": True,
-                    "detail": "paused" if paused else "not paused"})
+    # 9. pause state uses the same read-only authority as the plan/daemon.
+    pause_status, _, _ = _pause_reading()
+    detail = ("paused (invalid or unreadable pause record; explicit resume needed)"
+              if pause_status == "uncertain" else
+              "paused (stop marker only)" if pause_status == "marker" else
+              "timed pause expired; cleanup pending" if pause_status == "expired" else
+              "not paused" if pause_status == "absent" else "paused")
+    checks.append({"name": "pause", "ok": pause_status != "uncertain", "detail": detail})
 
     all_ok = all(c["ok"] for c in checks)
     exit_code = 0 if all_ok else 1

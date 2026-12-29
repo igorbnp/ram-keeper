@@ -114,3 +114,54 @@ Engstack staged scan remains `RECUSADO` for the 33 unchanged public baseline
 systemd/desktop identifier matches, with no added matched lines (no check
 suppressed). Native Omarchy acceptance and any measured improvement in
 physical RAM or latency are still separate release prerequisites.
+
+### Pause-record continuity follow-up
+
+A separate local audit against `eb6148d` used a fake critical-memory
+snapshot and a recorder replacing every kernel reclaim request. A missing
+or malformed pause record with an existing stop marker, duplicate keys,
+and an invalid timestamp each led to two recorded requests (125 MiB total)
+while the pause marker remained present or was removed as an apparent expiry.
+This was not a live reclaim or measured memory gain.
+
+The automatic daemon, read-only plan and doctor now share the same pause
+reader; unreadable, malformed, non-regular or ambiguous state conservatively
+retains pause. A valid timed expiry still clears the record and modern empty
+marker under the existing lock, but cleanup failure does not authorize work.
+A separate explicit legacy stop writes a nonempty marker; the retained expired
+timed record is not authority to clear it. Unknown nonempty markers likewise
+retain the pause. A present `set_at` must be finite, nonnegative and no later
+than the deadline; legacy records without it retain compatibility. Expiry
+rechecks the marker after unlinking the stale record. The compatibility
+QML STOP writer now takes the same pause lock and atomically replaces its
+marker, preventing a supported writer from racing cleanup. Arbitrary
+external writers ignoring that lock and in-flight kernel operations cannot
+be made atomic by these checks. Explicit resume and the existing separation
+of manual requests from automatic pause
+are preserved. Observation remains the independent stronger veto for all
+requests. Counterexamples test marker-only state, malformed and duplicate keys,
+invalid deadline types, oversized/non-regular records, failed expiry cleanup,
+read-only diagnosis and positive explicit resume.
+
+Additional adversarial replay: the independent fixture inserted a fresh
+`1\n` STOP marker while expiry deleted the old record. Before the correction
+that marker disappeared and two fictitious requests were recorded. Afterward
+it survives and zero requests are recorded. Independent replay also verifies
+coherent expiry, contradictory timestamps, corrupt/marker-only state, failed
+second unlink and a marker arriving between synthetic requests. The exact
+QML compatibility argv writer waits for the shared pause lock in a
+disposable directory and leaves its marker intact. With fake cgroups:
+129 policy tests, 36 integration tests, Node model and QML structure passed.
+This is not native shell/reclaim acceptance, a memory-saving benchmark or
+permission to update an active desktop.
+
+Reconciled with official main 5bfe160: its independent oversized-pause test
+remains present; its installer/notifier changes are unchanged. The shared
+pause reader subsumes the previous unreadable-record-only guard. Final
+composed isolated suite (dangerous stress disabled) passed all 14 groups,
+including 130 policy tests, integration and the exact legacy QML writer.
+The staged Engstack 21dd4f0 scanner still returns RECUSADO on both official
+baseline and candidate: 33 e-mail heuristic matches. Comparing type, path,
+and SHA-256 of the actual matched line, all 33 are unchanged (zero new or
+removed matches), personal-names scope NAO_MEDIDO; no rule was suppressed.
+Native shell acceptance, real reclaim and release remain unqualified.
