@@ -1656,6 +1656,7 @@ def test_non_finite_json_constants_in_pause_record_retain_pause_and_block_reclai
         '{"paused_until":1,"nested":{"y":-Infinity}}',
     ):
         d = rk.state_dir()
+        d.mkdir(parents=True, exist_ok=True)
         pause = d / "pause.json"
         marker = d / "paused-by-user"
         pause.write_text(payload, encoding="utf-8")
@@ -1672,6 +1673,7 @@ def test_non_finite_json_constants_in_pause_record_retain_pause_and_block_reclai
 
 def test_indefinite_pause_with_invalid_set_at_reports_uncertain():
     d = rk.state_dir()
+    d.mkdir(parents=True, exist_ok=True)
     (d / "pause.json").write_text('{"paused_until":null,"set_at":false}', encoding="utf-8")
     assert rk._pause_reading()[0] == "uncertain"
     assert rk._peek_paused() is True
